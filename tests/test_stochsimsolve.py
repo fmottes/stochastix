@@ -431,3 +431,154 @@ def test_faststochsimsolve_no_differentiation(simple_network):
     # Test that gradients cannot be computed (should raise error)
     with pytest.raises(ValueError, match='Reverse-mode differentiation'):
         jax.grad(simulate_and_loss, argnums=0)(k_birth_initial, k_death_initial)
+
+
+def test_time_overflow_consistent_at_absorbing_final_step():
+    """Verify save_propensities=True/False agree when last step reaches absorbing state."""
+    net = ReactionNetwork([Reaction('A -> 0', MassAction(k=100.0))])
+    key = jax.random.PRNGKey(0)
+    r_true = stochsimsolve(
+        key, net, jnp.array([1.0]), T=10.0, max_steps=1, save_propensities=True
+    )
+    r_false = stochsimsolve(
+        key, net, jnp.array([1.0]), T=10.0, max_steps=1, save_propensities=False
+    )
+    assert bool(r_true.time_overflow) is False
+    assert bool(r_false.time_overflow) is False
+
+
+def test_differentiable_solvers_no_nans_on_absorbing_states():
+    """Verify all differentiable solver modes pass debug_nans under vmap + grad."""
+    from stochastix.solvers import DifferentiableDirect, DifferentiableFirstReaction
+
+    for solver in (
+        DifferentiableDirect(reaction_grad='stgs'),
+        DifferentiableDirect(reaction_grad='reinmax'),
+        DifferentiableFirstReaction(reaction_grad='stgs'),
+        DifferentiableFirstReaction(reaction_grad='reinmax'),
+    ):
+        net_zero = ReactionNetwork(
+            [
+                Reaction('A -> 0', MassAction(k=1.0)),
+                Reaction('A -> A + B', MassAction(k=1.0)),
+            ]
+        )
+        step, _ = solver.step(
+            net_zero,
+            jnp.array(0.0),
+            jnp.array([0.0, 0.0]),
+            jnp.array([0.0, 0.0]),
+            None,
+            key=jax.random.PRNGKey(0),
+        )
+        assert jnp.all(jnp.isfinite(step.x_new))
+        assert not jnp.isnan(step.dt)
+
+        with jax.debug_nans(True):
+
+            def loss(log_k, solver=solver):
+                net = ReactionNetwork(
+                    [
+                        Reaction('A -> 0', MassAction(log_k[0], transform=jnp.exp)),
+                        Reaction('A -> A + B', MassAction(log_k[1], transform=jnp.exp)),
+                    ]
+                )
+                keys = jax.random.split(jax.random.PRNGKey(0), 4)
+                res = eqx.filter_vmap(
+                    lambda k: stochsimsolve(
+                        k,
+                        net,
+                        jnp.array([1.0, 0.0]),
+                        T=10.0,
+                        max_steps=10,
+                        solver=solver,
+                    )
+                )(keys)
+                return res.x.sum() + res.t.sum()
+
+            g = eqx.filter_grad(loss)(jnp.array([0.0, 0.0]))
+            assert jnp.all(jnp.isfinite(g))
+
+
+def test_differentiable_direct_custom_jvp_skips_softmax_forward():
+    """Verify exact-forward DifferentiableDirect skips softmax on forward-only calls."""
+    from stochastix.solvers import DifferentiableDirect
+
+    net = ReactionNetwork(
+        [
+            Reaction('0 -> A', MassAction(k=jnp.array(1.0))),
+            Reaction('A -> 0', MassAction(k=jnp.array(0.5))),
+        ]
+    )
+    solver = DifferentiableDirect(exact_fwd=True, reaction_grad='stgs')
+    x = jnp.array([5.0])
+    a = net.propensity_fn(x, 0.0)
+    jaxpr = str(
+        jax.make_jaxpr(
+            lambda a_in: (
+                solver.step(
+                    net, jnp.array(0.0), x, a_in, None, key=jax.random.PRNGKey(0)
+                )[0].x_new
+            )
+        )(a)
+    )
+    # Forward-only primal trace should not evaluate exp/softmax for reaction weights
+    assert 'exp' not in jaxpr
+
+
+def test_tau_leaping_respects_tau_min():
+    """Verify TauLeaping enforces tau >= tau_min even when 10/a_sum < tau_min."""
+    net = ReactionNetwork([Reaction('0 -> A', MassAction(k=1e6))])
+    solver = TauLeaping(epsilon=0.03, tau_min=1e-2)
+    a = net.propensity_fn(jnp.array([10.0]), 0.0)
+    tau = solver._compute_tau(net, jnp.array([10.0]), a)
+    assert bool(tau >= jnp.asarray(1e-2, dtype=tau.dtype))
+
+
+def test_state_utils_numpy_and_pytree_scalar_add():
+    """Verify pytree_to_state handles np.ndarray/batch-1 and add_to_state handles scalars."""
+    import numpy as np
+
+    from stochastix import add_to_state
+
+    arr = pytree_to_state(np.array([1.0, 2.0]), ('A', 'B'))
+    assert jnp.allclose(arr, jnp.array([1.0, 2.0]))
+
+    # Batch size 1 trajectories should not have batch dimension squeezed away
+    batched_dict = {'A': jnp.ones((1, 5)), 'B': jnp.zeros((1, 5))}
+    flat = pytree_to_state(batched_dict, ('A', 'B'))
+    assert flat.shape == (1, 5, 2)
+
+    state = {'A': jnp.array(1.0), 'B': jnp.array(2.0)}
+    updated = add_to_state(state, 3.0, species=('A', 'B'))
+    assert jnp.isclose(updated['A'], 4.0) and jnp.isclose(updated['B'], 5.0)
+
+    updated_arr = add_to_state(state, jnp.array(3.0), species=('A', 'B'))
+    assert jnp.isclose(updated_arr['A'], 4.0) and jnp.isclose(updated_arr['B'], 5.0)
+
+
+def test_systems_mean_field_and_missing_T():
+    """Verify MeanFieldModel dynamic T/saveat_steps and missing T validation."""
+    from stochastix import DirectMethod, MeanFieldModel, StochasticModel
+
+    net = ReactionNetwork([Reaction('A -> B', MassAction(k=1.0))])
+    assert not issubclass(MeanFieldModel, StochasticModel)
+
+    with pytest.raises(ValueError, match='Final simulation time'):
+        StochasticModel(net, DirectMethod(), T=None)(
+            jax.random.PRNGKey(0), jnp.array([10.0, 0.0])
+        )
+
+    mf = MeanFieldModel(net, T=None, saveat_steps=5)
+    with pytest.raises(ValueError, match='Final simulation time'):
+        mf(None, jnp.array([10.0, 0.0]))
+
+    sol = mf(None, jnp.array([10.0, 0.0]), T=2.0)
+    assert sol.t.shape == (5,)
+    assert jnp.isclose(sol.t[-1], 2.0)
+    assert jnp.isclose(sol.x[-1, 0], 10.0 * jnp.exp(-2.0), rtol=1e-2)
+
+    # Overriding T at call time must rescale saveat grid
+    mf_fixed = MeanFieldModel(net, T=1.0, saveat_steps=5)
+    sol2 = mf_fixed(None, jnp.array([10.0, 0.0]), T=4.0)
+    assert jnp.isclose(sol2.t[-1], 4.0)

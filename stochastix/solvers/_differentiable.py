@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import math
 import typing
 from typing import Any
@@ -198,20 +199,69 @@ def _validate_reaction_grad(reaction_grad, exact_fwd, logits_scale):
             raise ValueError('ReinMax requires a finite logits_scale >= 1')
 
 
-def _reinmax(logits: jax.Array, sample: jax.Array, temperature: float) -> jax.Array:
+def _reinmax(
+    logits: jax.Array, sample: jax.Array, temperature: float | jax.Array
+) -> jax.Array:
     """Return a hard sample with ReinMax's surrogate derivative in logit space."""
-    probabilities = jax.nn.softmax(logits)
+    finite_mask = jnp.isfinite(logits)
+    has_finite = jnp.any(finite_mask)
+    safe_logits = jnp.where(has_finite, logits, 0.0)
+    probabilities = jax.nn.softmax(safe_logits)
     midpoint = jax.lax.stop_gradient(
-        (sample + jax.nn.softmax(logits / temperature)) / 2
+        (sample + jax.nn.softmax(safe_logits / temperature)) / 2
     )
     # This perturbation is zero forward, with the logit derivative backward.
     # Mask disabled reactions before subtraction to avoid -inf - (-inf).
-    finite_logits = jnp.where(jnp.isfinite(logits), logits, 0.0)
+    finite_logits = jnp.where(finite_mask, logits, 0.0)
     perturbation = finite_logits - jax.lax.stop_gradient(finite_logits)
     weights = midpoint * jnp.exp(perturbation)
-    corrected = weights / jnp.sum(weights)
+    weight_sum = jnp.sum(weights)
+    safe_weight_sum = jnp.where(weight_sum > 0, weight_sum, 1.0)
+    corrected = weights / safe_weight_sum
     surrogate = 2 * corrected - probabilities / 2
-    return sample + (surrogate - jax.lax.stop_gradient(surrogate))
+    result = sample + (surrogate - jax.lax.stop_gradient(surrogate))
+    return jnp.where(has_finite, result, jnp.zeros_like(result))
+
+
+@functools.partial(jax.custom_jvp, nondiff_argnums=(5,))
+def _direct_straight_through_delta_x(
+    a: jax.Array,
+    gumbels: jax.Array,
+    stoichiometry_matrix: jax.Array,
+    r_hard: jax.Array,
+    logits_scale: jax.Array,
+    reaction_grad: str,
+) -> jax.Array:
+    """Exact state update forward; STGS or ReinMax surrogate derivative in AD."""
+    return stoichiometry_matrix[:, r_hard]
+
+
+@_direct_straight_through_delta_x.defjvp
+def _direct_straight_through_delta_x_jvp(reaction_grad: str, primals, tangents):
+    a, gumbels, stoichiometry_matrix, r_hard, logits_scale = primals
+    da, _, _, _, d_scale = tangents
+    primal_out = stoichiometry_matrix[:, r_hard]
+
+    def _soft_delta_x(a_val: jax.Array, scale: jax.Array) -> jax.Array:
+        positive = a_val > 0
+        any_positive = jnp.any(positive)
+        safe_a = jnp.where(positive, a_val, jnp.ones_like(a_val))
+        logits = jnp.where(positive, jnp.log(safe_a), -jnp.inf)
+        if reaction_grad == 'reinmax':
+            sample = jax.nn.one_hot(r_hard, a_val.size, dtype=a_val.dtype)
+            weights = _reinmax(logits, sample, scale)
+        else:
+            perturbed = logits + gumbels
+            safe_perturbed = jnp.where(any_positive, perturbed, 0.0)
+            weights = jnp.where(
+                any_positive,
+                jax.nn.softmax(safe_perturbed / scale),
+                0.0,
+            )
+        return stoichiometry_matrix @ weights
+
+    _, tangent_out = jax.jvp(_soft_delta_x, (a, logits_scale), (da, d_scale))
+    return primal_out, tangent_out
 
 
 class DifferentiableDirect(AbstractStochasticSolver):
@@ -354,32 +404,30 @@ class DifferentiableDirect(AbstractStochasticSolver):
 
         gumbels = rng.gumbel(key_gumbel, shape=a.shape)
         positive = a > 0
+        any_positive = jnp.any(positive)
         safe_a = jnp.where(positive, a, jnp.ones_like(a))
         logits = jnp.where(positive, jnp.log(safe_a), -jnp.inf)
         perturbed_logits = logits + gumbels
         r_hard = jnp.argmax(perturbed_logits)
 
-        if self.reaction_grad == 'reinmax':
-            sample = jax.nn.one_hot(r_hard, a.size, dtype=a.dtype)
-            reaction_weights = _reinmax(logits, sample, self.logits_scale)
-        else:
-            reaction_weights = jax.nn.softmax(perturbed_logits / self.logits_scale)
-
-        delta_x_soft = self._delta_x_soft(stoichiometry_matrix, reaction_weights)
-
         if self.is_exact_solver:
-            # Exact forward pass with straight-through estimator
+            # Exact forward pass via custom_jvp: skips softmax + matvec on forward-only runs
+            # while preserving exact STGS / ReinMax JVP and VJP derivatives.
             reaction_idx = r_hard
-
-            # compute delta_x for the exact forward pass
-            delta_x_hard = self._delta_x(stoichiometry_matrix, r_hard)
-            delta_x = jax.lax.stop_gradient(delta_x_hard) + (
-                delta_x_soft - jax.lax.stop_gradient(delta_x_soft)
+            scale = jnp.asarray(self.logits_scale, dtype=a.dtype)
+            delta_x = _direct_straight_through_delta_x(
+                a, gumbels, stoichiometry_matrix, r_hard, scale, self.reaction_grad
             )
-
             x_new = x + delta_x
         else:
             # Soft forward pass (inexact)
+            safe_perturbed = jnp.where(any_positive, perturbed_logits, 0.0)
+            reaction_weights = jnp.where(
+                any_positive,
+                jax.nn.softmax(safe_perturbed / self.logits_scale),
+                0.0,
+            )
+            delta_x_soft = self._delta_x_soft(stoichiometry_matrix, reaction_weights)
             x_new = x + delta_x_soft
             reaction_idx = reaction_weights
 
@@ -531,6 +579,7 @@ class DifferentiableFirstReaction(AbstractStochasticSolver):
         dtype = jnp.result_type(float)
         u = rng.uniform(key, shape=a.shape, dtype=dtype, minval=jnp.finfo(dtype).tiny)
         positive = a > 0
+        any_positive = jnp.any(positive)
         safe_a = jnp.where(positive, a, jnp.ones_like(a))
         dt_vec = jnp.where(
             positive,
@@ -547,12 +596,17 @@ class DifferentiableFirstReaction(AbstractStochasticSolver):
 
             # The minimum is Exp(sum(a)), independently of the winning reaction.
             # Keep its forward sample, but use d(dt) = -dt * d(log(sum(a))).
-            log_a0 = jnp.log(jnp.sum(a))
-            dt_soft = jax.lax.stop_gradient(dt_hard) * jnp.exp(
+            # Guard a0 == 0 and inf dt_hard so absorbing dead branches never form NaN.
+            a0 = jnp.sum(a)
+            safe_a0 = jnp.where(a0 > 0, a0, 1.0)
+            log_a0 = jnp.log(safe_a0)
+            safe_dt_hard = jnp.where(any_positive, dt_hard, 0.0)
+            dt_soft = jax.lax.stop_gradient(safe_dt_hard) * jnp.exp(
                 jax.lax.stop_gradient(log_a0) - log_a0
             )
         else:
-            reaction_weights = jax.nn.softmax(-dt_vec / self.logits_scale)
+            safe_neg_dt = jnp.where(any_positive, -dt_vec / self.logits_scale, 0.0)
+            reaction_weights = jnp.where(any_positive, jax.nn.softmax(safe_neg_dt), 0.0)
             dt_soft = jnp.sum(reaction_weights * jnp.where(positive, dt_vec, 0.0))
 
         delta_x_soft = self._delta_x_soft(stoichiometry_matrix, reaction_weights)
@@ -569,14 +623,15 @@ class DifferentiableFirstReaction(AbstractStochasticSolver):
             x_new = x + delta_x
 
             # compute dt for the exact forward pass
-            dt = jax.lax.stop_gradient(dt_hard) + (
+            dt_st = jax.lax.stop_gradient(jnp.where(any_positive, dt_hard, 0.0)) + (
                 dt_soft - jax.lax.stop_gradient(dt_soft)
             )
+            dt = jnp.where(any_positive, dt_st, jnp.inf)
 
         else:
             # Soft forward pass (inexact)
             x_new = x + delta_x_soft
-            dt = dt_soft
+            dt = jnp.where(any_positive, dt_soft, jnp.inf)
             reaction_idx = reaction_weights
 
         step_result = SimulationStep(

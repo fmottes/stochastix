@@ -20,73 +20,22 @@ if typing.TYPE_CHECKING:
 _DEFAULT_STOCHASTIC_SOLVER = DifferentiableDirect()
 
 
-def _do_step_logic(
-    network: ReactionNetwork,
-    solver: AbstractStochasticSolver,
-    controller: AbstractController | None,
-    T: float,
-    t: jnp.ndarray,
-    x: jnp.ndarray,
-    controller_state: typing.Any,
-    solver_state: typing.Any,
-    key_step: jnp.ndarray,
-    reaction_null: jnp.ndarray,
-):
-    """Core stepping logic that performs one simulation step.
-
-    This function is shared between stochsimsolve and faststochsimsolve.
-    """
-    key_solver, key_controller = jax.random.split(key_step)
-
-    # compute propensities
-    a = solver.propensities(network, x, t)
-    a0 = jnp.sum(a)
-
-    def _do_step(args):
-        network, t, x, a, solver_state, key_solver = args
-        step_result, solver_state_new = solver.step(
-            network, t, x, a, solver_state, key=key_solver
-        )
-        return step_result, solver_state_new
-
-    def _stop(args):
-        _network, _t, x, a, solver_state, _key_solver = args
-        dt = jnp.array(0.0)
-        a_stop = jnp.zeros_like(a)
-
-        step_result = SimulationStep(
-            x_new=x,
-            dt=dt,
-            reaction_idx=reaction_null,
-            propensities=a_stop,
-        )
-
-        return step_result, solver_state
-
-    do_step = jnp.logical_and(t < T, a0 > 0)
-
-    # stop if time is up or if there are no more reactions
-    step_args = (network, t, x, a, solver_state, key_solver)
-
-    step_result, solver_state_new = jax.lax.cond(do_step, _do_step, _stop, step_args)
-
-    if controller is not None:
-        step_result, controller_state = controller.step(
-            t, step_result, controller_state, key_controller
-        )
-
-    # If controller is triggered it will set a new dt
-    # It the new dt keeps the sim within the sim T boundary then it will be accepted
+def _clamp_step_to_horizon(
+    t: jax.Array,
+    x: jax.Array,
+    T: float | jax.Array,
+    step_result: SimulationStep,
+    reaction_null: jax.Array,
+    a_zeros: jax.Array,
+) -> tuple[jax.Array, jax.Array, SimulationStep]:
+    """Reject state updates whose proposed event time exceeds horizon T."""
     new_t_candidate = t + step_result.dt
-
-    # Reject state update if event would exceed time T
-    # Can be confusing when calculating final state statistics
     would_exceed_T = new_t_candidate > T
     new_t = jnp.where(would_exceed_T, T, new_t_candidate)
-    new_dt = jnp.where(would_exceed_T, T - t, step_result.dt)  # for consistency
+    new_dt = jnp.where(would_exceed_T, T - t, step_result.dt)
     new_x = jnp.where(would_exceed_T, x, step_result.x_new)
     new_r = jnp.where(would_exceed_T, reaction_null, step_result.reaction_idx)
-    new_a = jnp.where(would_exceed_T, jnp.zeros_like(a), step_result.propensities)
+    new_a = jnp.where(would_exceed_T, a_zeros, step_result.propensities)
 
     new_step_result = SimulationStep(
         x_new=new_x,
@@ -94,17 +43,82 @@ def _do_step_logic(
         reaction_idx=new_r,
         propensities=new_a,
     )
+    return new_t, new_x, new_step_result
+
+
+def _do_step_logic(
+    network: ReactionNetwork,
+    solver: AbstractStochasticSolver,
+    controller: AbstractController | None,
+    T: float | jax.Array,
+    t: jax.Array,
+    x: jax.Array,
+    controller_state: typing.Any,
+    solver_state: typing.Any,
+    key_step: jax.Array,
+    reaction_null: jax.Array,
+    a_zeros: jax.Array,
+):
+    """Core stepping logic that performs one simulation step for `stochsimsolve`."""
+    key_solver, key_controller = jax.random.split(key_step)
+    zero_dt = jnp.asarray(0.0, dtype=t.dtype)
+
+    def _stop_step(args):
+        _network, _t, x_cur, s_state, _k_solver = args
+        step_result = SimulationStep(
+            x_new=x_cur,
+            dt=zero_dt,
+            reaction_idx=reaction_null,
+            propensities=a_zeros,
+        )
+        return step_result, s_state
+
+    def _active_step(args):
+        net, t_cur, x_cur, s_state, k_solver = args
+        a = solver.propensities(net, x_cur, t_cur)
+        a0 = jnp.sum(a)
+
+        def _do_step(a_arg):
+            return solver.step(net, t_cur, x_cur, a_arg, s_state, key=k_solver)
+
+        def _no_rxn(_a_arg):
+            return (
+                SimulationStep(
+                    x_new=x_cur,
+                    dt=zero_dt,
+                    reaction_idx=reaction_null,
+                    propensities=a_zeros,
+                ),
+                s_state,
+            )
+
+        return jax.lax.cond(a0 > 0, _do_step, _no_rxn, a)
+
+    # Gate propensity evaluation on t < T so non-vmapped runs skip trailing steps.
+    step_args = (network, t, x, solver_state, key_solver)
+    step_result, solver_state_new = jax.lax.cond(
+        t < T, _active_step, _stop_step, step_args
+    )
+
+    if controller is not None:
+        step_result, controller_state = controller.step(
+            t, step_result, controller_state, key_controller
+        )
+
+    new_t, new_x, new_step_result = _clamp_step_to_horizon(
+        t, x, T, step_result, reaction_null, a_zeros
+    )
 
     return new_t, new_x, controller_state, solver_state_new, new_step_result
 
 
 def _initialize_simulation(
-    key: jnp.ndarray,
+    key: jax.Array,
     network: ReactionNetwork,
     solver: AbstractStochasticSolver,
     controller: AbstractController | None,
-    x0: jnp.ndarray | dict[str, float] | typing.Any,
-    t0: float,
+    x0: jax.Array | dict[str, float] | typing.Any,
+    t0: float | jax.Array,
 ):
     """Initialize solver and controller states.
 
@@ -113,7 +127,7 @@ def _initialize_simulation(
     """
     key_init, key_loop = jax.random.split(key)
 
-    t0 = jnp.array(t0)
+    t0 = jnp.asarray(t0, dtype=jnp.result_type(float))
 
     x_init = pytree_to_state(x0, network.species)
 
@@ -226,6 +240,7 @@ def stochsimsolve(
     key_loop, t0, x_init, a_init, solver_state0, controller_state, reaction_null = (
         _initialize_simulation(key, network, solver, controller, x0, t0)
     )
+    a_zeros = jnp.zeros_like(a_init)
 
     #########################################################
     # Simulation Loop using scan (supports differentiation)
@@ -250,6 +265,7 @@ def stochsimsolve(
                 solver_state,
                 key_step,
                 reaction_null,
+                a_zeros,
             )
         )
         new_carry = (new_t, new_x, new_controller_state, new_solver_state, key_next)
@@ -260,14 +276,9 @@ def stochsimsolve(
 
         if not save_propensities:
             # Create a step result without propensities to save memory
-            new_step_result = SimulationStep(
-                x_new=new_step_result.x_new,
-                dt=new_step_result.dt,
-                reaction_idx=new_step_result.reaction_idx,
-                propensities=None,
-            )
+            new_step_result = new_step_result._replace(propensities=None)
 
-        return new_carry, new_step_result
+        return new_carry, (new_t, new_step_result)
 
     if checkpoint:
         _step = jax.checkpoint(_step)
@@ -280,24 +291,20 @@ def stochsimsolve(
     # Extract final state from carry
     t_final, x_final, _controller_state_final, _solver_state_final, _ = final_carry
 
+    # Check overflow using propensities at the actual final state (x_final, t_final)
+    a_final = solver.propensities(network, x_final, t_final)
+    time_overflow = jnp.logical_and(t_final < T, a_final.sum() > 0)
+
     if save_trajectory:
         # Mode: Full trajectory
-        x_h = history.x_new
-        dt_h = history.dt
-        a_h = history.propensities
-        r_h = history.reaction_idx
+        t_h, step_history = history
+        x_h = step_history.x_new
+        a_h = step_history.propensities
+        r_h = step_history.reaction_idx
 
-        # Prepend initial state
+        # Prepend initial state; t_h directly records carried times without cumsum drift
         xs = jnp.vstack([x_init, x_h])
-        ts = jnp.cumsum(jnp.hstack([jnp.array(t0), dt_h]))
-
-        # Check if simulation stopped due to time limit or max steps
-        if save_propensities:
-            time_overflow = jnp.logical_and(ts[-1] < T, a_h[-1].sum() > 0)
-        else:
-            # Need to check final propensities for time_overflow
-            final_a = solver.propensities(network, x_h[-1], ts[-1])
-            time_overflow = jnp.logical_and(ts[-1] < T, final_a.sum() > 0)
+        ts = jnp.hstack([t0, t_h])
 
         xs = state_to_pytree(x0, network.species, xs)
 
@@ -311,21 +318,13 @@ def stochsimsolve(
         )
     else:
         # Mode: Only initial and final states
-        # Stack initial and final states
         xs = jnp.vstack([x_init, x_final])
         ts = jnp.array([t0, t_final])
 
-        # Compute propensities if needed
         if save_propensities:
-            a_init_array = a_init
-            a_final = solver.propensities(network, x_final, t_final)
-            a_stack = jnp.vstack([a_init_array, a_final])
+            a_stack = jnp.vstack([a_init, a_final])
         else:
             a_stack = None
-
-        # Check if simulation stopped due to time limit or max steps
-        a_final_check = solver.propensities(network, x_final, t_final)
-        time_overflow = jnp.logical_and(t_final < T, a_final_check.sum() > 0)
 
         xs = state_to_pytree(x0, network.species, xs)
 
@@ -403,47 +402,52 @@ def faststochsimsolve(
     key_loop, t0, x_init, a_init, solver_state0, controller_state, reaction_null = (
         _initialize_simulation(key, network, solver, controller, x0, t0)
     )
+    a_zeros = jnp.zeros_like(a_init)
 
     #########################################################
     # Simulation Loop using while_loop (stops early)
     #########################################################
     def _cond(carry):
-        t, x, _controller_state, _solver_state, step_count, _key_current = carry
-        a = solver.propensities(network, x, t)
+        t, _x, a, _controller_state, _solver_state, step_count, _key_current = carry
         a0 = jnp.sum(a)
         return jnp.logical_and(jnp.logical_and(t < T, a0 > 0), step_count < max_steps)
 
     def _body(carry):
-        t, x, controller_state, solver_state, step_count, key_current = carry
+        t, x, a, controller_state, solver_state, step_count, key_current = carry
         key_step, key_next = jax.random.split(key_current)
-        new_t, new_x, new_controller_state, new_solver_state, _new_step_result = (
-            _do_step_logic(
-                network,
-                solver,
-                controller,
-                T,
-                t,
-                x,
-                controller_state,
-                solver_state,
-                key_step,
-                reaction_null,
-            )
+        key_solver, key_controller = jax.random.split(key_step)
+
+        step_result, new_solver_state = solver.step(
+            network, t, x, a, solver_state, key=key_solver
         )
+
+        new_controller_state = controller_state
+        if controller is not None:
+            step_result, new_controller_state = controller.step(
+                t, step_result, controller_state, key_controller
+            )
+
+        new_t, new_x, _ = _clamp_step_to_horizon(
+            t, x, T, step_result, reaction_null, a_zeros
+        )
+        new_a = solver.propensities(network, new_x, new_t)
+
         return (
             new_t,
             new_x,
+            new_a,
             new_controller_state,
             new_solver_state,
             step_count + 1,
             key_next,
         )
 
-    carry0 = (t0, x_init, controller_state, solver_state0, 0, key_loop)
+    carry0 = (t0, x_init, a_init, controller_state, solver_state0, 0, key_loop)
     final_carry = jax.lax.while_loop(_cond, _body, carry0)
     (
         t_final,
         x_final,
+        a_final,
         _controller_state_final,
         _solver_state_final,
         step_count_final,
@@ -454,19 +458,15 @@ def faststochsimsolve(
     xs = jnp.vstack([x_init, x_final])
     ts = jnp.array([t0, t_final])
 
-    # Compute propensities if needed
+    # Reuse carried a_final for both saved propensities and overflow check
     if save_propensities:
-        a_init_array = a_init
-        a_final = solver.propensities(network, x_final, t_final)
-        a_stack = jnp.vstack([a_init_array, a_final])
+        a_stack = jnp.vstack([a_init, a_final])
     else:
         a_stack = None
 
-    # Check if simulation stopped due to time limit or max steps
-    a_final_check = solver.propensities(network, x_final, t_final)
     time_overflow = jnp.logical_and(
         t_final < T,
-        jnp.logical_and(a_final_check.sum() > 0, step_count_final >= max_steps),
+        jnp.logical_and(a_final.sum() > 0, step_count_final >= max_steps),
     )
 
     xs = state_to_pytree(x0, network.species, xs)

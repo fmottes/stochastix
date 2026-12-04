@@ -1,16 +1,18 @@
 import typing
 from typing import Any
 
+import jax
 import jax.numpy as jnp
 import jax.tree_util as jtu
+import numpy as np
 from equinox import is_array
 
 
 def add_to_state(
-    x: jnp.ndarray,
-    delta_x: float | jnp.floating | jnp.integer | jnp.ndarray,
+    x: jax.Array | Any,
+    delta_x: float | jax.Array | Any,
     species: None | tuple[str, ...] = None,
-) -> jnp.ndarray | Any:
+) -> jax.Array | Any:
     """Additively applies state updates to a flat state vector or PyTree.
 
     Updates can be a single number, a PyTree, or a flat array. If a single number, it is added to all species. If a PyTree, must have the same structure as `x`. If a flat array, must have the same length as `x` (if `x` is an array) or the number of species (if `x` is a PyTree).
@@ -31,15 +33,25 @@ def add_to_state(
         if species is None:
             raise ValueError('species must be provided if x is a PyTree')
 
-        # if delta_x is not a single number, convert it to a PyTree like x
-        if not isinstance(delta_x, int | float | jnp.floating | jnp.integer):
-            delta_x = state_to_pytree(x, species, delta_x)
+        is_scalar_delta = isinstance(
+            delta_x, int | float | np.number | jnp.floating | jnp.integer
+        ) or (is_array(delta_x) and jnp.ndim(delta_x) == 0)
 
-        _apply = lambda x, dx: x + dx if is_array(x) else x
+        if is_scalar_delta:
+            return jtu.tree_map(
+                lambda leaf: leaf + delta_x if is_array(leaf) else leaf, x
+            )
+
+        if isinstance(delta_x, jax.Array | np.ndarray | list | tuple) and not hasattr(
+            delta_x, '_fields'
+        ):
+            delta_x = state_to_pytree(x, species, jnp.asarray(delta_x))
+
+        _apply = lambda leaf, dx: leaf + dx if is_array(leaf) else leaf
         return jtu.tree_map(_apply, x, delta_x)
 
 
-def pytree_to_state(tree: typing.Any, species: tuple[str, ...]) -> jnp.ndarray:
+def pytree_to_state(tree: typing.Any, species: tuple[str, ...]) -> jax.Array:
     """Converts a PyTree or other initial state formats to a flat JAX array.
 
     This function processes an initial state `tree` which can be a dictionary, an
@@ -51,7 +63,6 @@ def pytree_to_state(tree: typing.Any, species: tuple[str, ...]) -> jnp.ndarray:
         tree: The initial state. Can be a PyTree (dictionary, custom object) with
             leaves named after species, or an array-like object.
         species: The species names, in the order they should appear in the output array.
-        dtype: The data type for the output array.
 
     Returns:
         A 1D JAX array representing the state vector, ordered according to `species`.
@@ -59,7 +70,9 @@ def pytree_to_state(tree: typing.Any, species: tuple[str, ...]) -> jnp.ndarray:
     dtype = jnp.result_type(float)
 
     # Fast-path: array-like provided in species order
-    if isinstance(tree, (jnp.ndarray | list | tuple)) and not hasattr(tree, '_fields'):
+    if isinstance(tree, jax.Array | np.ndarray | list | tuple) and not hasattr(
+        tree, '_fields'
+    ):
         arr = jnp.asarray(tree, dtype=dtype)
         if arr.ndim == 0 and len(species) == 1:
             return arr.reshape(1)
@@ -77,7 +90,7 @@ def pytree_to_state(tree: typing.Any, species: tuple[str, ...]) -> jnp.ndarray:
 
     # Generic PyTree path: collect leaves whose path names match species
     species_set = set(species)
-    collected: dict[str, jnp.ndarray] = {}
+    collected: dict[str, jax.Array] = {}
 
     def _collect(path, leaf):
         # Determine the name of this leaf from the last path key
@@ -108,8 +121,11 @@ def pytree_to_state(tree: typing.Any, species: tuple[str, ...]) -> jnp.ndarray:
             raise ValueError(
                 f'Species {", ".join(missing)} not found in the provided PyTree.'
             )
-        # Ensure scalars; squeeze 0-d arrays to scalars and stack
-        values = [jnp.asarray(collected[s]).squeeze() for s in species]
+        # Convert 1-element 1D leaves to scalars without stripping batch dims like (1, T)
+        values = [
+            collected[s].squeeze(0) if collected[s].shape == (1,) else collected[s]
+            for s in species
+        ]
         return jnp.stack(values, axis=-1)
 
     # Fallbacks for simple dict or attribute-based objects
@@ -131,7 +147,7 @@ def pytree_to_state(tree: typing.Any, species: tuple[str, ...]) -> jnp.ndarray:
     arr = jnp.asarray(tree, dtype=dtype)
     if arr.ndim == 0 and len(species) == 1:
         return arr.reshape(1)
-    if arr.shape != (..., len(species)):
+    if arr.ndim == 0 or arr.shape[-1] != len(species):
         raise ValueError(
             'If tree is an iterable, its last dimension must match the number of species. '
             f'Got tree with shape {arr.shape} for {len(species)} species.'
@@ -142,7 +158,7 @@ def pytree_to_state(tree: typing.Any, species: tuple[str, ...]) -> jnp.ndarray:
 def state_to_pytree(
     template: typing.Any,
     species: tuple[str, ...],
-    x_trajectory: jnp.ndarray,
+    x_trajectory: jax.Array,
 ) -> typing.Any:
     """Converts a flat state trajectory array back into a PyTree.
 
@@ -163,9 +179,9 @@ def state_to_pytree(
         A PyTree of the same structure as `template`, but with species leaves replaced by their trajectories, or the original `x_trajectory` if `template` was array-like.
     """
     # Fast-path: array-like input was provided initially
-    if isinstance(template, (jnp.ndarray | list | tuple | int | float)) and not hasattr(
-        template, '_fields'
-    ):
+    if isinstance(
+        template, jax.Array | np.ndarray | list | tuple | int | float | np.number
+    ) and not hasattr(template, '_fields'):
         return x_trajectory
 
     species_to_idx = {s: i for i, s in enumerate(species)}

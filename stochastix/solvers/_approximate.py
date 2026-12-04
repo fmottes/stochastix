@@ -151,32 +151,36 @@ class TauLeaping(AbstractStochasticSolver):
         N_crit = jnp.maximum(1.0, epsilon_prime_x)
 
         # Compute tau candidates from mean bound: tau <= N_crit_i / |mu_i|
-        mu_nonzero = jnp.abs(mu) > 1e-12  # Avoid division by zero
-        tau_mu = jnp.where(mu_nonzero, N_crit / jnp.abs(mu), jnp.inf)
+        abs_mu = jnp.abs(mu)
+        mu_nonzero = abs_mu > 1e-12  # Avoid division by zero
+        safe_abs_mu = jnp.where(mu_nonzero, abs_mu, 1.0)
+        tau_mu = jnp.where(mu_nonzero, N_crit / safe_abs_mu, jnp.inf)
 
         # Compute tau candidates from variance bound: tau <= N_crit_i^2 / sigma_i^2
         sigma_nonzero = sigma_squared > 1e-12  # Avoid division by zero
+        safe_sigma_sq = jnp.where(sigma_nonzero, sigma_squared, 1.0)
         tau_sigma = jnp.where(
             sigma_nonzero,
             N_crit**2
-            / sigma_squared,  # N_crit is squared here, as per Cao et al. Eq. 12
+            / safe_sigma_sq,  # N_crit is squared here, as per Cao et al. Eq. 12
             jnp.inf,
         )
 
         # Take the minimum over all species and both bounds
         tau = jnp.minimum(jnp.min(tau_mu), jnp.min(tau_sigma))
 
-        # Ensure tau is not too small and handle numerical issues
-        tau = jnp.maximum(tau, self.tau_min)
-
         # Additional safety: if tau is too large compared to characteristic time scales,
         # limit it to prevent excessive jumping
-        characteristic_time = jnp.where(a_sum > 0, 1.0 / a_sum, jnp.inf)
+        safe_a_sum = jnp.where(a_sum > 0, a_sum, 1.0)
+        characteristic_time = jnp.where(a_sum > 0, 1.0 / safe_a_sum, jnp.inf)
         tau = jnp.where(
             jnp.logical_and(jnp.isfinite(tau), a_sum > 0),
             jnp.minimum(tau, 10.0 * characteristic_time),
             tau,
         )
+
+        # Ensure tau respects tau_min whenever reactions are possible
+        tau = jnp.maximum(tau, self.tau_min)
 
         # Return infinity if no reactions are possible
         tau = jnp.where(a_sum == 0, jnp.inf, tau)

@@ -7,6 +7,7 @@ from typing import Any
 
 import diffrax as dfx
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 
 from ._simulation_results import SimulationResults
@@ -35,14 +36,14 @@ class StochasticModel(eqx.Module):
 
     network: ReactionNetwork
     solver: AbstractStochasticSolver
-    T: float | jnp.ndarray | None = None
+    T: float | jax.Array | None = None
     max_steps: int = int(1e4)
 
     def __init__(
         self,
         network: ReactionNetwork,
         solver: AbstractStochasticSolver,
-        T: float | jnp.ndarray | None = None,
+        T: float | jax.Array | None = None,
         max_steps: int = int(1e4),
     ):
         """Initialize the stochastic model.
@@ -62,9 +63,9 @@ class StochasticModel(eqx.Module):
     @eqx.filter_jit()
     def __call__(
         self,
-        key: jnp.ndarray,
+        key: jax.Array,
         x0: Any,
-        T: float | jnp.ndarray | None = None,
+        T: float | jax.Array | None = None,
         **kwargs: Any,
     ) -> SimulationResults:
         """Execute the simulation.
@@ -84,7 +85,10 @@ class StochasticModel(eqx.Module):
         """
         if T is None:
             if self.T is None:
-                T = jnp.nan
+                raise ValueError(
+                    'Final simulation time `T` must be provided either at '
+                    'initialization or when calling the model.'
+                )
             T = self.T
 
         solution = stochsimsolve(
@@ -100,7 +104,7 @@ class StochasticModel(eqx.Module):
         return solution
 
 
-class MeanFieldModel(StochasticModel):
+class MeanFieldModel(eqx.Module):
     """A mean field model combining a reaction network and a diffrax solver.
 
     This class serves as a high-level convenience wrapper for running deterministic
@@ -116,22 +120,23 @@ class MeanFieldModel(StochasticModel):
         network: The reaction network defining the system's structure.
         solver: The `diffrax` solver for the ODE simulation.
         T: The final time of the simulation.
-        saveat: A `diffrax.SaveAt` object specifying when to save the solution.
+        saveat: The saved time configuration (`-1` for final time only, an integer
+            number of linearly spaced points, or an explicit sequence/array of times).
         max_steps: The maximum number of steps for the solver.
     """
 
     network: ReactionNetwork
     solver: dfx.AbstractSolver
-    T: float | jnp.ndarray | None = None
-    saveat: dfx.SaveAt = dfx.SaveAt(t1=True)
+    T: float | jax.Array | None = None
+    saveat: int | list[float] | tuple[float, ...] | jax.Array = -1
     max_steps: int = int(1e4)
 
     def __init__(
         self,
         network: ReactionNetwork,
         solver: dfx.AbstractSolver = _DEFAULT_ODE_SOLVER,
-        T: float | jnp.ndarray | None = None,
-        saveat_steps: int | list[float] | jnp.ndarray = -1,
+        T: float | jax.Array | None = None,
+        saveat_steps: int | list[float] | tuple[float, ...] | jax.Array = -1,
         max_steps: int = int(1e4),
     ):
         """Initialize the mean field model.
@@ -150,22 +155,16 @@ class MeanFieldModel(StochasticModel):
         self.solver = solver
         self.T = T
         self.max_steps = int(max_steps)
-
-        if isinstance(saveat_steps, int) and saveat_steps == -1:
-            self.saveat = -1
-        elif isinstance(saveat_steps, int):
-            self.saveat = jnp.linspace(0.0, T, int(saveat_steps)).tolist()
-        else:
-            self.saveat = saveat_steps
+        self.saveat = saveat_steps
 
     @eqx.filter_jit()
     def __call__(
         self,
-        key: jnp.ndarray | None,
-        x0: jnp.ndarray,
-        T: float | jnp.ndarray | None = None,
+        key: jax.Array | None,
+        x0: Any,
+        T: float | jax.Array | None = None,
         max_steps: int | None = None,
-        saveat_steps: int | list[float] | jnp.ndarray = None,
+        saveat_steps: int | list[float] | tuple[float, ...] | jax.Array | None = None,
         **kwargs: Any,
     ) -> SimulationResults:
         """Execute the ODE simulation using diffrax.
@@ -186,14 +185,15 @@ class MeanFieldModel(StochasticModel):
         """
         if T is None:
             if self.T is None:
-                t1 = jnp.nan
+                raise ValueError(
+                    'Final simulation time `T` must be provided either at '
+                    'initialization or when calling the model.'
+                )
             t1 = self.T
         else:
             t1 = T
 
         if max_steps is None:
-            if self.max_steps is None:
-                max_steps = jnp.nan
             max_steps = self.max_steps
 
         if saveat_steps is None:
@@ -204,7 +204,7 @@ class MeanFieldModel(StochasticModel):
         elif isinstance(saveat_steps, int):
             saveat = dfx.SaveAt(ts=jnp.linspace(0.0, t1, int(saveat_steps)))
         else:
-            saveat = dfx.SaveAt(ts=saveat_steps)
+            saveat = dfx.SaveAt(ts=jnp.asarray(saveat_steps))
 
         t0 = 0.0  # Assuming simulation starts at t=0
 
