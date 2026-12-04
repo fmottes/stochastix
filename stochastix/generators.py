@@ -2,16 +2,35 @@
 
 from __future__ import annotations
 
-import jax.numpy as jnp
+import jax
+import numpy as np
 
 from .kinetics import HillAA, HillActivator, HillRepressor, MassAction
 from .reaction import Reaction, ReactionNetwork
 
 
+def _unpack_param(param, count: int, name: str) -> tuple:
+    """Broadcast a scalar or unpack a length-`count` sequence/1D array."""
+    if isinstance(param, jax.Array | np.ndarray):
+        if param.ndim == 0:
+            return (param,) * count
+        if param.ndim == 1 and param.shape[0] == count:
+            return tuple(param[i] for i in range(count))
+        raise ValueError(
+            f'`{name}` must be a scalar or 1D array of length {count}, '
+            f'got shape {param.shape}.'
+        )
+    if isinstance(param, tuple | list):
+        if len(param) != count:
+            raise ValueError(f'`{name}` must have length {count}, got {len(param)}.')
+        return tuple(param)
+    return (param,) * count
+
+
 def lotka_volterra_model(
-    alpha: float | jnp.floating = 1.1,
-    beta: float | jnp.floating = 0.4,
-    gamma: float | jnp.floating = 0.4,
+    alpha: float | jax.Array = 1.1,
+    beta: float | jax.Array = 0.4,
+    gamma: float | jax.Array = 0.4,
 ) -> ReactionNetwork:
     """Generate a basic Lotka-Volterra predator-prey model.
 
@@ -39,9 +58,9 @@ def lotka_volterra_model(
 
 
 def sirs_model(
-    beta: float | jnp.floating = 1.0,
-    gamma: float | jnp.floating = 0.1,
-    nu: float | jnp.floating = 0.01,
+    beta: float | jax.Array = 1.0,
+    gamma: float | jax.Array = 0.1,
+    nu: float | jax.Array = 0.01,
 ) -> ReactionNetwork:
     """Generate a classic SIRS epidemiological model.
 
@@ -79,10 +98,10 @@ def sirs_model(
 
 
 def single_gene_expression_model(
-    k_m: float | jnp.floating = 0.1,
-    k_p: float | jnp.floating = 10.0,
-    gamma_m: float | jnp.floating = 0.1,
-    gamma_p: float | jnp.floating = 0.01,
+    k_m: float | jax.Array = 0.1,
+    k_p: float | jax.Array = 10.0,
+    gamma_m: float | jax.Array = 0.1,
+    gamma_p: float | jax.Array = 0.01,
 ) -> ReactionNetwork:
     """Generate a Thattai-van Oudenaarden model for single-gene expression.
 
@@ -113,9 +132,9 @@ def single_gene_expression_model(
 
 
 def michaelis_menten_explicit_model(
-    k_f: float | jnp.floating = 0.01,
-    k_r: float | jnp.floating = 0.001,
-    k_cat: float | jnp.floating = 0.1,
+    k_f: float | jax.Array = 0.01,
+    k_r: float | jax.Array = 0.001,
+    k_cat: float | jax.Array = 0.1,
 ) -> ReactionNetwork:
     """Generate an explicit Michaelis-Menten enzyme kinetics model.
 
@@ -145,10 +164,10 @@ def michaelis_menten_explicit_model(
 
 
 def schlogl_model(
-    k1: float | jnp.floating = 1.0,
-    k2: float | jnp.floating = 0.18,
-    k3: float | jnp.floating = 2.4,
-    k4: float | jnp.floating = 1.0,
+    k1: float | jax.Array = 1.0,
+    k2: float | jax.Array = 0.18,
+    k3: float | jax.Array = 2.4,
+    k4: float | jax.Array = 1.0,
 ) -> ReactionNetwork:
     """Generate the Schlögl model, a classic example of a bistable system.
 
@@ -181,11 +200,11 @@ def schlogl_model(
 
 
 def hopfield_kinetic_proofreading_model(
-    k_f: float | jnp.floating = 1.0,
-    k_r: float | jnp.floating = 0.1,
-    k_p: float | jnp.floating = 1.0,
-    k_d: float | jnp.floating = 0.1,
-    k_cat: float | jnp.floating = 10.0,
+    k_f: float | jax.Array = 1.0,
+    k_r: float | jax.Array = 0.1,
+    k_p: float | jax.Array = 1.0,
+    k_d: float | jax.Array = 0.1,
+    k_cat: float | jax.Array = 10.0,
 ) -> ReactionNetwork:
     """Generate a Hopfield kinetic proofreading model.
 
@@ -224,11 +243,11 @@ def hopfield_kinetic_proofreading_model(
 
 
 def toggle_switch_model(
-    alpha: float | jnp.floating | jnp.ndarray | tuple | list = 100.0,
-    alpha0: float | jnp.floating | jnp.ndarray | tuple | list = 0.1,
-    K: float | jnp.floating | jnp.ndarray | tuple | list = 50.0,
-    beta: float | jnp.floating | jnp.ndarray | tuple | list = 1.0,
-    n: float | jnp.floating | jnp.ndarray | tuple | list = 2.0,
+    alpha: float | jax.Array | tuple | list = 100.0,
+    alpha0: float | jax.Array | tuple | list = 0.1,
+    K: float | jax.Array | tuple | list = 50.0,
+    beta: float | jax.Array | tuple | list = 1.0,
+    n: float | jax.Array | tuple | list = 2.0,
 ) -> ReactionNetwork:
     """Generate a toggle switch gene regulatory network.
 
@@ -256,30 +275,11 @@ def toggle_switch_model(
     Returns:
         ReactionNetwork representing the toggle switch system.
     """
-    if isinstance(alpha, jnp.ndarray | tuple | list):
-        alphaA, alphaB = alpha
-    else:
-        alphaA, alphaB = alpha, alpha
-
-    if isinstance(alpha0, jnp.ndarray | tuple | list):
-        alpha0A, alpha0B = alpha0
-    else:
-        alpha0A, alpha0B = alpha0, alpha0
-
-    if isinstance(K, jnp.ndarray | tuple | list):
-        KA, KB = K
-    else:
-        KA, KB = K, K
-
-    if isinstance(beta, jnp.ndarray | tuple | list):
-        betaA, betaB = beta
-    else:
-        betaA, betaB = beta, beta
-
-    if isinstance(n, jnp.ndarray | tuple | list):
-        nA, nB = n
-    else:
-        nA, nB = n, n
+    alphaA, alphaB = _unpack_param(alpha, 2, 'alpha')
+    alpha0A, alpha0B = _unpack_param(alpha0, 2, 'alpha0')
+    KA, KB = _unpack_param(K, 2, 'K')
+    betaA, betaB = _unpack_param(beta, 2, 'beta')
+    nA, nB = _unpack_param(n, 2, 'n')
 
     reactions = [
         # Repressed gene expression
@@ -301,11 +301,11 @@ def toggle_switch_model(
 
 
 def repressilator_model(
-    alpha: float | jnp.floating | jnp.ndarray | tuple | list = 100.0,
-    alpha0: float | jnp.floating | jnp.ndarray | tuple | list = 1.0,
-    K: float | jnp.floating | jnp.ndarray | tuple | list = 50.0,
-    beta: float | jnp.floating | jnp.ndarray | tuple | list = 5.0,
-    n: float | jnp.floating | jnp.ndarray | tuple | list = 2.0,
+    alpha: float | jax.Array | tuple | list = 100.0,
+    alpha0: float | jax.Array | tuple | list = 1.0,
+    K: float | jax.Array | tuple | list = 50.0,
+    beta: float | jax.Array | tuple | list = 5.0,
+    n: float | jax.Array | tuple | list = 2.0,
 ) -> ReactionNetwork:
     """Generate a repressilator gene regulatory network.
 
@@ -337,30 +337,11 @@ def repressilator_model(
     Returns:
         ReactionNetwork representing the repressilator system.
     """
-    if isinstance(alpha, jnp.ndarray | tuple | list):
-        alphaA, alphaB, alphaC = alpha
-    else:
-        alphaA, alphaB, alphaC = alpha, alpha, alpha
-
-    if isinstance(alpha0, jnp.ndarray | tuple | list):
-        alpha0A, alpha0B, alpha0C = alpha0
-    else:
-        alpha0A, alpha0B, alpha0C = alpha0, alpha0, alpha0
-
-    if isinstance(K, jnp.ndarray | tuple | list):
-        KA, KB, KC = K
-    else:
-        KA, KB, KC = K, K, K
-
-    if isinstance(beta, jnp.ndarray | tuple | list):
-        betaA, betaB, betaC = beta
-    else:
-        betaA, betaB, betaC = beta, beta, beta
-
-    if isinstance(n, jnp.ndarray | tuple | list):
-        nA, nB, nC = n
-    else:
-        nA, nB, nC = n, n, n
+    alphaA, alphaB, alphaC = _unpack_param(alpha, 3, 'alpha')
+    alpha0A, alpha0B, alpha0C = _unpack_param(alpha0, 3, 'alpha0')
+    KA, KB, KC = _unpack_param(K, 3, 'K')
+    betaA, betaB, betaC = _unpack_param(beta, 3, 'beta')
+    nA, nB, nC = _unpack_param(n, 3, 'n')
 
     reactions = [
         # Repressed gene expression (repressed by the previous gene in the cycle)
@@ -390,22 +371,22 @@ def repressilator_model(
 
 def ffl_c1_model(
     # X parameters
-    k_x: float | jnp.floating = 0.0,
-    beta_x: float | jnp.floating = 0.0,
+    k_x: float | jax.Array = 0.0,
+    beta_x: float | jax.Array = 0.0,
     # Y parameters
-    alpha_y: float | jnp.floating = 100.0,
-    alpha0_y: float | jnp.floating = 0.1,
-    K_xy: float | jnp.floating = 50.0,
-    n_xy: float | jnp.floating = 2.0,
-    beta_y: float | jnp.floating = 1.0,
+    alpha_y: float | jax.Array = 100.0,
+    alpha0_y: float | jax.Array = 0.1,
+    K_xy: float | jax.Array = 50.0,
+    n_xy: float | jax.Array = 2.0,
+    beta_y: float | jax.Array = 1.0,
     # Z parameters
-    alpha_z: float | jnp.floating = 100.0,
-    alpha0_z: float | jnp.floating = 0.1,
-    K_xz: float | jnp.floating = 50.0,
-    K_yz: float | jnp.floating = 50.0,
-    n_xz: float | jnp.floating = 2.0,
-    n_yz: float | jnp.floating = 2.0,
-    beta_z: float | jnp.floating = 1.0,
+    alpha_z: float | jax.Array = 100.0,
+    alpha0_z: float | jax.Array = 0.1,
+    K_xz: float | jax.Array = 50.0,
+    K_yz: float | jax.Array = 50.0,
+    n_xz: float | jax.Array = 2.0,
+    n_yz: float | jax.Array = 2.0,
+    beta_z: float | jax.Array = 1.0,
     # Logic
     logic: str = 'and',
     competitive_binding: bool = False,
@@ -473,10 +454,10 @@ def ffl_c1_model(
 
     reactions = []
 
-    if k_x > 0:
+    if isinstance(k_x, jax.core.Tracer) or k_x > 0:
         reactions.append(Reaction('0 -> X', MassAction(k_x), name='X_production'))
 
-    if beta_x > 0:
+    if isinstance(beta_x, jax.core.Tracer) or beta_x > 0:
         reactions.append(Reaction('X -> 0', MassAction(beta_x), name='X_degradation'))
 
     reactions.extend(

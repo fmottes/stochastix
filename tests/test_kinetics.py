@@ -520,7 +520,7 @@ def test_mlp_kinetics_all_species():
 
     assert kinetics.mlp is not None
     assert kinetics._requires_species == ('S1', 'S2', 'S3')  # Sorted
-    assert kinetics._input_species_idx is None
+    assert kinetics._input_species_idx == (0, 1, 2)
 
     x = jnp.array([10.0, 5.0, 2.0])
 
@@ -584,8 +584,9 @@ def test_mlp_ode_rate_fn():
         ('HillAA', 'or', True, 50, 50, 0.0, 66.66666),
         ('HillAA', 'and', False, 50, 50, 0.0, 25.0),
         ('HillAA', 'or', False, 50, 50, 10.0, 85.0),  # with leakage
-        # HillRR - Note: 'and' with competitive binding is blocked by __init__, so not tested here.
+        # HillRR
         ('HillRR', 'and', False, 50, 50, 0.0, 25.0),
+        ('HillRR', 'and', True, 50, 50, 0.0, 33.33333),
         ('HillRR', 'or', False, 50, 50, 0.0, 75.0),
         ('HillRR', 'and', False, 50, 50, 10.0, 35.0),  # with leakage
         # HillAR
@@ -646,7 +647,7 @@ def test_hill_2d(
     'kinetics_class_name, logic, competitive_binding',
     [
         ('HillAA', 'and', True),
-        ('HillRR', 'and', True),
+        ('HillRR', 'or', True),
     ],
 )
 def test_hill_2d_invalid_combo(kinetics_class_name, logic, competitive_binding):
@@ -783,3 +784,115 @@ def test_check_params_errors():
         HillAA('X1', 'X2', v=1, K1=-1, K2=1, n1=1, n2=1, logic='or')
     with pytest.raises(ValueError, match='`n` must be positive'):
         HillAA('X1', 'X2', v=1, K1=1, K2=1, n1=-1, n2=1, logic='or')
+
+
+def test_hill_zero_regulator_exact_and_jit_constructible():
+    """Verify Hill kinetics are exact at X=0 (even for small n), have finite grads, and work under jit."""
+    ha = HillActivator('X', v=100.0, K=10.0, n=0.1, v0=0.0, _regulator_idx=0)
+    hr = HillRepressor('X', v=100.0, K=10.0, n=0.1, v0=0.0, _regulator_idx=0)
+    assert float(ha.propensity_fn(jnp.array([0.0]), None)) == 0.0
+    assert float(hr.propensity_fn(jnp.array([0.0]), None)) == 100.0
+
+    # Gradients w.r.t. (v, K, n) at X=0 are finite and zero for K, n
+    g_n = jax.grad(
+        lambda n: HillActivator(
+            'X', v=100.0, K=10.0, n=n, v0=0.0, _regulator_idx=0
+        ).propensity_fn(jnp.array([0.0]), None)
+    )(jnp.array(0.5))
+    assert jnp.isfinite(g_n) and float(g_n) == 0.0
+
+    # 2D competitive & independent Hill at (0, 0) have exact limits and finite gradients
+    for cls, logic, comp, expected in [
+        (HillAA, 'or', True, 0.0),
+        (HillAA, 'or', False, 0.0),
+        (HillRR, 'and', True, 100.0),
+        (HillRR, 'and', False, 100.0),
+        (HillAR, 'and', True, 0.0),
+        (HillAR, 'or', True, 100.0),
+    ]:
+        kw = (
+            {
+                'activator': 'X1',
+                'repressor': 'X2',
+                'Ka': 10.0,
+                'Kr': 10.0,
+                'na': 0.2,
+                'nr': 0.2,
+            }
+            if cls is HillAR
+            else (
+                {
+                    'activator1': 'X1',
+                    'activator2': 'X2',
+                    'K1': 10.0,
+                    'K2': 10.0,
+                    'n1': 0.2,
+                    'n2': 0.2,
+                }
+                if cls is HillAA
+                else {
+                    'repressor1': 'X1',
+                    'repressor2': 'X2',
+                    'K1': 10.0,
+                    'K2': 10.0,
+                    'n1': 0.2,
+                    'n2': 0.2,
+                }
+            )
+        )
+        kin = cls(v=100.0, logic=logic, competitive_binding=comp, **kw)
+        kin = kin._bind_to_network({'X1': 0, 'X2': 1})
+        val, g = jax.value_and_grad(lambda x, k=kin: k.propensity_fn(x, None))(
+            jnp.array([0.0, 0.0])
+        )
+        assert float(val) == pytest.approx(expected)
+        assert jnp.all(jnp.isfinite(g))
+
+    # Construction inside jax.jit works without TracerBoolConversionError
+    @jax.jit
+    def eval_inside_jit(v):
+        k1 = HillActivator('X', v=v, K=10.0, n=2.0, _regulator_idx=0)
+        k2 = HillAA(
+            'X',
+            'Y',
+            v=v,
+            K1=10.0,
+            K2=10.0,
+            n1=2.0,
+            n2=2.0,
+            logic='or',
+            competitive_binding=True,
+            _activator1_idx=0,
+            _activator2_idx=1,
+        )
+        return k1.propensity_fn(jnp.array([10.0, 10.0]), None) + k2.propensity_fn(
+            jnp.array([10.0, 10.0]), None
+        )
+
+    assert jnp.isfinite(eval_inside_jit(jnp.array(10.0)))
+
+
+def test_mm_zero_km_and_mlp_wildcard_binding():
+    """Verify MichaelisMenten S=0, k_m=0 avoids NaN and MLP wildcard binds cleanly."""
+    from stochastix.kinetics import MLP
+    from stochastix.reaction import Reaction, ReactionNetwork
+
+    mm = MichaelisMenten(enzyme=10.0, k_cat=1.0, k_m=0.0)
+    assert float(mm.propensity_fn(jnp.array([0.0]), jnp.array([1.0]))) == 0.0
+
+    # Wildcard MLP respects sorted species order and raises if unbound
+    mlp_explicit = MLP(['B'], [4], key=jax.random.PRNGKey(0))
+    with pytest.raises(RuntimeError, match='not initialized'):
+        mlp_explicit.propensity_fn(jnp.array([1.0]), jnp.array([0.0]))
+
+    net = ReactionNetwork(
+        [
+            Reaction('0 -> A', MLP('*', [4], key=jax.random.PRNGKey(1))),
+            Reaction('B -> C', MassAction(1.0)),
+        ]
+    )
+    assert net[0].kinetics._input_species_idx == (0, 1, 2)
+    # Slicing subnetwork preserves bound MLP input species and evaluates cleanly
+    sub = net[0:1]
+    assert sub[0].kinetics._input_species_idx == (0, 1, 2)
+    assert jnp.isfinite(sub.propensity_fn(jnp.array([1.0, 2.0, 3.0]), 0.0)).all()

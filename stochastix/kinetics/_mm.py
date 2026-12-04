@@ -5,9 +5,10 @@ from __future__ import annotations
 from collections.abc import Callable
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 
-from ._base import AbstractKinetics, _identity
+from ._base import AbstractKinetics, _identity, _replace_fields
 
 
 class MichaelisMenten(AbstractKinetics):
@@ -33,12 +34,11 @@ class MichaelisMenten(AbstractKinetics):
     """
 
     enzyme: str | float = eqx.field(static=True)
-    enzyme_idx: int
-    k_cat: float | jnp.ndarray
+    enzyme_idx: int = eqx.field(static=True)
+    k_cat: float | jax.Array
     transform_k_cat: Callable = eqx.field(static=True)
-    k_m: float | jnp.ndarray
+    k_m: float | jax.Array
     transform_k_m: Callable = eqx.field(static=True)
-    _requires_species: tuple[str, ...] = eqx.field(static=True)
 
     def __init__(
         self,
@@ -76,15 +76,7 @@ class MichaelisMenten(AbstractKinetics):
     def _bind_to_network(self, species_map: dict[str, int]):
         """Binds the kinetics by embedding the enzyme index."""
         if isinstance(self.enzyme, str):
-            idx = species_map[self.enzyme]
-            return MichaelisMenten(
-                enzyme=self.enzyme,
-                k_cat=self.k_cat,
-                k_m=self.k_m,
-                transform_k_cat=self.transform_k_cat,
-                transform_k_m=self.transform_k_m,
-                _enzyme_idx=idx,
-            )
+            return _replace_fields(self, enzyme_idx=species_map[self.enzyme])
         return self
 
     def propensity_fn(self, x, reactants, t=None, volume=1.0):
@@ -115,7 +107,9 @@ class MichaelisMenten(AbstractKinetics):
             E = self.enzyme
 
         v_max = k_cat * E  # in molecules/time
-        return v_max * S / (k_m * volume + S)
+        denom = k_m * volume + S
+        safe_denom = jnp.where(denom > 0, denom, 1.0)
+        return jnp.where(denom > 0, v_max * S / safe_denom, 0.0)
 
     def ode_rate_fn(self, x, reactants, t=None, volume=1.0):
         """Calculates the Michaelis-Menten deterministic rate.
@@ -132,17 +126,4 @@ class MichaelisMenten(AbstractKinetics):
         Returns:
             The deterministic rate in molecules per unit time.
         """
-        S_idx = jnp.argmax(reactants)
-        S_conc = x[S_idx] / volume
-
-        k_cat = self.transform_k_cat(self.k_cat)
-        k_m = self.transform_k_m(self.k_m)
-
-        if isinstance(self.enzyme, str):
-            E_conc = x[self.enzyme_idx] / volume
-        else:
-            E_conc = self.enzyme / volume
-
-        v_max_conc = k_cat * E_conc  # in concentration/time
-        rate_in_conc_units = v_max_conc * S_conc / (k_m + S_conc)
-        return rate_in_conc_units * volume
+        return self.propensity_fn(x, reactants, t, volume)

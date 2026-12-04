@@ -174,6 +174,7 @@ class ReactionNetwork(eqx.Module):
             all_species.update(s for s, _ in r.reactants_and_coeffs)
             all_species.update(s for s, _ in r.products_and_coeffs)
             all_species.update(r.kinetics_species)
+            all_species.update(r.kinetics._requires_species)
 
         self.species = tuple(sorted(all_species))
         self._species_map = {s: i for i, s in enumerate(self.species)}

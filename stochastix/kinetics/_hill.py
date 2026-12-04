@@ -6,18 +6,125 @@ import warnings
 from collections.abc import Callable
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 from jax import nn
 
-from ._base import AbstractKinetics, _identity
+from ._base import AbstractKinetics, _identity, _replace_fields
 
 
-class HillActivator(AbstractKinetics):
+def _validate_hill_param(
+    value: float | jax.Array,
+    transform: Callable | None,
+    param_name: str,
+    class_name: str,
+) -> None:
+    """Validate a concrete Hill parameter without crashing on traced JAX arrays."""
+    if isinstance(value, jax.core.Tracer):
+        return
+    if value < 0:
+        if transform is None:
+            raise ValueError(f'`{param_name}` must be positive for {class_name}.')
+        warnings.warn(
+            f'`{param_name}` is negative. Please ensure the provided '
+            f'`transform_{param_name}` maps it to a positive value.'
+        )
+
+
+def _hill_1d_response(
+    X: jax.Array, K_in_counts: jax.Array | float, n: jax.Array | float
+) -> jax.Array:
+    """Compute X^n / (K^n + X^n) safely, exact at X <= 0 with finite gradients."""
+    dtype = jnp.result_type(X, K_in_counts, n, float)
+    X_f = jnp.asarray(X, dtype=dtype)
+    K_f = jnp.asarray(K_in_counts, dtype=dtype)
+    n_f = jnp.asarray(n, dtype=dtype)
+
+    tiny = jnp.finfo(dtype).tiny
+    safe_K = jnp.maximum(K_f, tiny)
+    pos_X = X_f > 0
+    safe_ratio = jnp.where(pos_X, jnp.maximum(X_f / safe_K, tiny), 1.0)
+    active = nn.sigmoid(n_f * jnp.log(safe_ratio))
+    zero_val = jnp.where(n_f > 0, 0.0, jnp.where(n_f < 0, 1.0, 0.5))
+    return jnp.where(pos_X, active, zero_val)
+
+
+class _AbstractHill1D(AbstractKinetics):
+    """Shared base class for single-regulator Hill kinetics."""
+
+    regulator: str = eqx.field(static=True)
+    regulator_idx: int = eqx.field(static=True)
+    v: float | jax.Array
+    transform_v: Callable = eqx.field(static=True)
+    v0: float | jax.Array
+    transform_v0: Callable = eqx.field(static=True)
+    K: float | jax.Array
+    transform_K: Callable = eqx.field(static=True)
+    n: float | jax.Array
+    transform_n: Callable = eqx.field(static=True)
+
+    _n_sign: float = 1.0
+    _require_positive_n: bool = True
+
+    def __init__(
+        self,
+        regulator: str,
+        v: float | jax.Array,
+        K: float | jax.Array,
+        n: float | jax.Array = 1.0,
+        v0: float | jax.Array = 0.0,
+        transform_v: Callable | None = None,
+        transform_K: Callable | None = None,
+        transform_n: Callable | None = None,
+        transform_v0: Callable | None = None,
+        *,
+        _regulator_idx: int = -1,
+    ):
+        cls_name = type(self).__name__
+        _validate_hill_param(v, transform_v, 'v', cls_name)
+        _validate_hill_param(v0, transform_v0, 'v0', cls_name)
+        _validate_hill_param(K, transform_K, 'K', cls_name)
+        if self._require_positive_n:
+            _validate_hill_param(n, transform_n, 'n', cls_name)
+
+        self.regulator = regulator
+        self.v = v
+        self.transform_v = _identity if transform_v is None else transform_v
+        self.v0 = v0
+        self.transform_v0 = _identity if transform_v0 is None else transform_v0
+        self.K = K
+        self.transform_K = _identity if transform_K is None else transform_K
+        self.n = n
+        self.transform_n = _identity if transform_n is None else transform_n
+        self._requires_species = (regulator,)
+        self.regulator_idx = _regulator_idx
+
+    def _bind_to_network(self, species_map: dict[str, int]):
+        """Binds the kinetics to a network by setting the regulator index."""
+        return _replace_fields(self, regulator_idx=species_map[self.regulator])
+
+    def propensity_fn(self, x, reactants, t=None, volume=1.0):
+        """Calculate the Hill propensity in molecules/time."""
+        X = x[self.regulator_idx]
+        v = self.transform_v(self.v)
+        v0 = self.transform_v0(self.v0)
+        K = self.transform_K(self.K)
+        n = self._n_sign * self.transform_n(self.n)
+
+        prop = _hill_1d_response(X, K * volume, n)
+        return (v0 + v * prop) * volume
+
+    def ode_rate_fn(self, x, reactants, t=None, volume=1.0):
+        """Calculate the Hill deterministic ODE rate in molecules/time."""
+        return self.propensity_fn(x, reactants, t, volume)
+
+
+class HillActivator(_AbstractHill1D):
     """Hill kinetics for gene activation by a single regulator.
 
     This class implements Hill kinetics for modeling gene activation, where the
     expression rate increases with regulator concentration following a sigmoidal
-    response curve.
+    response curve: ``v0 + v * X^n / (K^n + X^n)``.
 
     Attributes:
         regulator: The name of the regulator species that activates the reaction.
@@ -37,180 +144,16 @@ class HillActivator(AbstractKinetics):
         ode_rate_fn: Calculate the Hill activator ODE rate.
     """
 
-    regulator: str = eqx.field(static=True)
-    regulator_idx: int
-    v: float | jnp.ndarray
-    transform_v: Callable = eqx.field(static=True)
-    v0: float | jnp.ndarray
-    transform_v0: Callable = eqx.field(static=True)
-    K: float | jnp.ndarray
-    transform_K: Callable = eqx.field(static=True)
-    n: float | jnp.ndarray
-    transform_n: Callable = eqx.field(static=True)
-    _requires_species: tuple[str, ...] = eqx.field(static=True)
-
-    def __init__(
-        self,
-        regulator: str,
-        v: float | jnp.ndarray,
-        K: float | jnp.ndarray,
-        n: float | jnp.ndarray = 1.0,
-        v0: float | jnp.ndarray = 0.0,
-        transform_v: Callable | None = None,
-        transform_K: Callable | None = None,
-        transform_n: Callable | None = None,
-        transform_v0: Callable | None = None,
-        *,
-        _regulator_idx: int = -1,
-    ):
-        """Initializes the HillActivator kinetics.
-
-        Args:
-            regulator: The name of the regulator species.
-            v: The limiting rate (concentration/time).
-            K: The half-saturation constant (concentration).
-            n: The Hill coefficient (must be positive). Defaults to 1.0.
-            v0: The leaky expression rate (concentration/time). Defaults to 0.0.
-            transform_v: A transform for `v`.
-            transform_K: A transform for `K`.
-            transform_n: A transform for `n`.
-            transform_v0: A transform for `v0`.
-            _regulator_idx: Internal use: index of the regulator species.
-        """
-        if v < 0:
-            if transform_v is None:
-                raise ValueError('`v` must be positive for HillActivator.')
-            else:
-                warnings.warn(
-                    '`v` is negative. Please ensure the provided `transform_v` maps it to a positive value.'
-                )
-        if v0 < 0:
-            if transform_v0 is None:
-                raise ValueError('`v0` must be positive for HillActivator.')
-            else:
-                warnings.warn(
-                    '`v0` is negative. Please ensure the provided `transform_v0` maps it to a positive value.'
-                )
-
-        if K < 0:
-            if transform_K is None:
-                raise ValueError('`K` must be positive for HillActivator.')
-            else:
-                warnings.warn(
-                    '`K` is negative. Please ensure the provided `transform_K` maps it to a positive value.'
-                )
-
-        if n < 0:
-            if transform_n is None:
-                raise ValueError('`n` must be positive for HillActivator.')
-            else:
-                warnings.warn(
-                    '`n` is negative. Please ensure the provided `transform_n` maps it to a positive value.'
-                )
-
-        self.regulator = regulator
-        self.v = v
-        self.transform_v = _identity if transform_v is None else transform_v
-        self.v0 = v0
-        self.transform_v0 = _identity if transform_v0 is None else transform_v0
-        self.K = K
-        self.transform_K = _identity if transform_K is None else transform_K
-        self.n = n
-        self.transform_n = _identity if transform_n is None else transform_n
-        self._requires_species = (regulator,)
-        self.regulator_idx = _regulator_idx
-
-    def _bind_to_network(self, species_map: dict[str, int]):
-        """Binds the kinetics to a network by setting the regulator index."""
-        idx = species_map[self.regulator]
-        return HillActivator(
-            regulator=self.regulator,
-            v=self.v,
-            K=self.K,
-            n=self.n,
-            v0=self.v0,
-            transform_v=self.transform_v,
-            transform_K=self.transform_K,
-            transform_n=self.transform_n,
-            transform_v0=self.transform_v0,
-            _regulator_idx=idx,
-        )
-
-    def propensity_fn(self, x, reactants, t=None, volume=1.0):
-        """Calculate the Hill activator propensity.
-
-        The propensity is given by `v0 + v * X^n / (K^n + X^n)`.
-
-        Args:
-            x: The current state of the system (species counts).
-            reactants: Stoichiometry of the reactants. Unused for Hill kinetics.
-            t: The current time. Unused for Hill kinetics.
-            volume: The volume of the system.
-
-        Returns:
-            The propensity of the reaction.
-        """
-        X = x[self.regulator_idx]
-        v = self.transform_v(self.v)
-        v0 = self.transform_v0(self.v0)
-        K = self.transform_K(self.K)
-        n = self.transform_n(self.n)
-
-        K_in_counts = K * volume
-        eps = jnp.finfo(jnp.result_type(X, K_in_counts, 1.0)).eps
-        safe_K = jnp.maximum(K_in_counts, eps)
-        ratio = X / safe_K
-
-        # The expression `ratio**n / (1 + ratio**n)` is equivalent to sigmoid(n * log(ratio))
-        # and is more numerically stable.
-        safe_ratio = jnp.maximum(ratio, eps)
-        log_arg = n * jnp.log(safe_ratio)
-        prop = nn.sigmoid(log_arg)
-
-        return (v0 * volume) + (v * volume) * prop
-
-    def ode_rate_fn(self, x, reactants, t=None, volume=1.0):
-        """Calculate the Hill activator ODE rate.
-
-        The rate is given by `v0 + v * X_conc^n / (K^n + X_conc^n)`, where
-        `X_conc` is the concentration of the regulator. The result is returned
-        in units of molecules/time.
-
-        Args:
-            x: The current state of the system (species counts).
-            reactants: Stoichiometry of the reactants. Unused for Hill kinetics.
-            t: The current time. Unused for Hill kinetics.
-            volume: The volume of the system.
-
-        Returns:
-            The rate of change of the species (molecules/time).
-        """
-        X = x[self.regulator_idx]
-        X_conc = X / volume
-        v = self.transform_v(self.v)
-        v0 = self.transform_v0(self.v0)
-        K = self.transform_K(self.K)
-        n = self.transform_n(self.n)
-
-        eps = jnp.finfo(jnp.result_type(X_conc, K, 1.0)).eps
-        safe_K = jnp.maximum(K, eps)
-        ratio = X_conc / safe_K
-
-        # The expression `ratio**n / (1 + ratio**n)` is equivalent to sigmoid(n * log(ratio))
-        # and is more numerically stable.
-        safe_ratio = jnp.maximum(ratio, eps)
-        log_arg = n * jnp.log(safe_ratio)
-        rate_in_conc_units = v * nn.sigmoid(log_arg)
-
-        return (v0 + rate_in_conc_units) * volume
+    _n_sign: float = 1.0
+    _require_positive_n: bool = True
 
 
-class HillRepressor(AbstractKinetics):
+class HillRepressor(_AbstractHill1D):
     """Hill kinetics for gene repression by a single regulator.
 
     This class implements Hill kinetics for modeling gene repression, where the
     expression rate decreases with regulator concentration following an inverted
-    sigmoidal response curve.
+    sigmoidal response curve: ``v0 + v * K^n / (K^n + X^n)``.
 
     Attributes:
         regulator: The name of the regulator species that represses the reaction.
@@ -230,181 +173,17 @@ class HillRepressor(AbstractKinetics):
         ode_rate_fn: Calculate the Hill repressor ODE rate.
     """
 
-    regulator: str = eqx.field(static=True)
-    regulator_idx: int
-    v: float | jnp.ndarray
-    transform_v: Callable = eqx.field(static=True)
-    v0: float | jnp.ndarray
-    transform_v0: Callable = eqx.field(static=True)
-    K: float | jnp.ndarray
-    transform_K: Callable = eqx.field(static=True)
-    n: float | jnp.ndarray
-    transform_n: Callable = eqx.field(static=True)
-    _requires_species: tuple[str, ...] = eqx.field(static=True)
-
-    def __init__(
-        self,
-        regulator: str,
-        v: float | jnp.ndarray,
-        K: float | jnp.ndarray,
-        n: float | jnp.ndarray = 1.0,
-        v0: float | jnp.ndarray = 0.0,
-        transform_v: Callable | None = None,
-        transform_K: Callable | None = None,
-        transform_n: Callable | None = None,
-        transform_v0: Callable | None = None,
-        *,
-        _regulator_idx: int = -1,
-    ):
-        """Initializes the HillRepressor kinetics.
-
-        Args:
-            regulator: The name of the regulator species.
-            v: The limiting rate (concentration/time).
-            K: The half-saturation constant (concentration).
-            n: The Hill coefficient (must be positive). Defaults to 1.0.
-            v0: The leaky expression rate (concentration/time). Defaults to 0.0.
-            transform_v: A transform for `v`.
-            transform_K: A transform for `K`.
-            transform_n: A transform for `n`.
-            transform_v0: A transform for `v0`.
-            _regulator_idx: Internal use: index of the regulator species.
-        """
-        if v < 0:
-            if transform_v is None:
-                raise ValueError('`v` must be positive for HillRepressor.')
-            else:
-                warnings.warn(
-                    '`v` is negative. Please ensure the provided `transform_v` maps it to a positive value.'
-                )
-        if v0 < 0:
-            if transform_v0 is None:
-                raise ValueError('`v0` must be positive for HillRepressor.')
-            else:
-                warnings.warn(
-                    '`v0` is negative. Please ensure the provided `transform_v0` maps it to a positive value.'
-                )
-
-        if K < 0:
-            if transform_K is None:
-                raise ValueError('`K` must be positive for HillRepressor.')
-            else:
-                warnings.warn(
-                    '`K` is negative. Please ensure the provided `transform_K` maps it to a positive value.'
-                )
-
-        if n < 0:
-            if transform_n is None:
-                raise ValueError('`n` must be positive for HillRepressor.')
-            else:
-                warnings.warn(
-                    '`n` is negative. Please ensure the provided `transform_n` maps it to a positive value.'
-                )
-
-        self.regulator = regulator
-        self.v = v
-        self.transform_v = _identity if transform_v is None else transform_v
-        self.v0 = v0
-        self.transform_v0 = _identity if transform_v0 is None else transform_v0
-        self.K = K
-        self.transform_K = _identity if transform_K is None else transform_K
-        self.n = n
-        self.transform_n = _identity if transform_n is None else transform_n
-        self._requires_species = (regulator,)
-        self.regulator_idx = _regulator_idx
-
-    def _bind_to_network(self, species_map: dict[str, int]):
-        """Binds the kinetics to a network by setting the regulator index."""
-        idx = species_map[self.regulator]
-        return HillRepressor(
-            regulator=self.regulator,
-            v=self.v,
-            K=self.K,
-            n=self.n,
-            v0=self.v0,
-            transform_v=self.transform_v,
-            transform_K=self.transform_K,
-            transform_n=self.transform_n,
-            transform_v0=self.transform_v0,
-            _regulator_idx=idx,
-        )
-
-    def propensity_fn(self, x, reactants, t=None, volume=1.0):
-        """Calculate the Hill repressor propensity.
-
-        The propensity is given by `v0 + v * K^n / (K^n + X^n)`, which is
-        equivalent to `v0 + v / (1 + (X/K)^n)`. The result is returned in
-        units of molecules/time.
-
-        Args:
-            x: The current state of the system (species counts).
-            reactants: Stoichiometry of the reactants. Unused for Hill kinetics.
-            t: The current time. Unused for Hill kinetics.
-            volume: The volume of the system.
-
-        Returns:
-            The propensity of the reaction (molecules/time).
-        """
-        X = x[self.regulator_idx]
-        v = self.transform_v(self.v)
-        v0 = self.transform_v0(self.v0)
-        K = self.transform_K(self.K)
-        n = self.transform_n(self.n)
-
-        K_in_counts = K * volume
-        eps = jnp.finfo(jnp.result_type(X, K_in_counts, 1.0)).eps
-        safe_K = jnp.maximum(K_in_counts, eps)
-        ratio = X / safe_K
-
-        # The expression `1 / (1 + ratio**n)` is equivalent to sigmoid(-n * log(ratio))
-        # and is more numerically stable.
-        safe_ratio = jnp.maximum(ratio, eps)
-        log_arg = -n * jnp.log(safe_ratio)
-        prop = nn.sigmoid(log_arg)
-
-        return (v0 * volume) + (v * volume) * prop
-
-    def ode_rate_fn(self, x, reactants, t=None, volume=1.0):
-        """Calculate the Hill repressor ODE rate.
-
-        The rate is given by `v0 + v * K^n / (K^n + X_conc^n)`. The result is
-        returned in units of molecules/time.
-
-        Args:
-            x: The current state of the system (species counts).
-            reactants: Stoichiometry of the reactants. Unused for Hill kinetics.
-            t: The current time. Unused for Hill kinetics.
-            volume: The volume of the system.
-
-        Returns:
-            The rate of change of the species (molecules/time).
-        """
-        X = x[self.regulator_idx]
-        X_conc = X / volume
-        v = self.transform_v(self.v)
-        v0 = self.transform_v0(self.v0)
-        K = self.transform_K(self.K)
-        n = self.transform_n(self.n)
-
-        eps = jnp.finfo(jnp.result_type(X_conc, K, 1.0)).eps
-        safe_K = jnp.maximum(K, eps)
-        ratio = X_conc / safe_K
-
-        # The expression `1 / (1 + ratio**n)` is equivalent to sigmoid(-n * log(ratio))
-        # and is more numerically stable.
-        safe_ratio = jnp.maximum(ratio, eps)
-        log_arg = -n * jnp.log(safe_ratio)
-        rate_in_conc_units = v * nn.sigmoid(log_arg)
-
-        return (v0 + rate_in_conc_units) * volume
+    _n_sign: float = -1.0
+    _require_positive_n: bool = True
 
 
-class HillSingleRegulator(AbstractKinetics):
+class HillSingleRegulator(_AbstractHill1D):
     """Hill kinetics for a single regulator with flexible activation/repression.
 
     This class provides a general form of Hill kinetics that can model both
     activation and repression using a single formulation. The sign of the Hill
-    coefficient `n` determines the regulatory behavior.
+    coefficient `n` determines the regulatory behavior (positive for activation,
+    negative for repression).
 
     Attributes:
         regulator: The name of the regulator species.
@@ -424,25 +203,16 @@ class HillSingleRegulator(AbstractKinetics):
         ode_rate_fn: Calculate the Hill ODE rate.
     """
 
-    regulator: str = eqx.field(static=True)
-    regulator_idx: int
-    v: float | jnp.ndarray
-    transform_v: Callable = eqx.field(static=True)
-    v0: float | jnp.ndarray
-    transform_v0: Callable = eqx.field(static=True)
-    K: float | jnp.ndarray
-    transform_K: Callable = eqx.field(static=True)
-    n: float | jnp.ndarray
-    transform_n: Callable = eqx.field(static=True)
-    _requires_species: tuple[str, ...] = eqx.field(static=True)
+    _n_sign: float = 1.0
+    _require_positive_n: bool = False
 
     def __init__(
         self,
         regulator: str,
-        v: float | jnp.ndarray,
-        K: float | jnp.ndarray,
-        n: float | jnp.ndarray,
-        v0: float | jnp.ndarray = 0.0,
+        v: float | jax.Array,
+        K: float | jax.Array,
+        n: float | jax.Array,
+        v0: float | jax.Array = 0.0,
         transform_v: Callable | None = None,
         transform_K: Callable | None = None,
         transform_n: Callable | None = None,
@@ -450,140 +220,16 @@ class HillSingleRegulator(AbstractKinetics):
         *,
         _regulator_idx: int = -1,
     ):
-        """Initializes the HillSingleRegulator kinetics.
-
-        Args:
-            regulator: The name of the regulator species.
-            v: The limiting rate (concentration/time).
-            K: The half-saturation constant (concentration).
-            n: The Hill coefficient (positive for activation, negative for repression).
-            v0: The leaky expression rate (concentration/time). Defaults to 0.0.
-            transform_v: A transform for `v`.
-            transform_K: A transform for `K`.
-            transform_n: A transform for `n`.
-            transform_v0: A transform for `v0`.
-            _regulator_idx: Internal use: index of the regulator species.
-        """
-        if v < 0:
-            if transform_v is None:
-                raise ValueError('`v` must be positive for HillSingleRegulator.')
-            else:
-                warnings.warn(
-                    '`v` is negative. Please ensure the provided `transform_v` maps it to a positive value.'
-                )
-        if v0 < 0:
-            if transform_v0 is None:
-                raise ValueError('`v0` must be positive for HillSingleRegulator.')
-            else:
-                warnings.warn(
-                    '`v0` is negative. Please ensure the provided `transform_v0` maps it to a positive value.'
-                )
-        if K < 0:
-            if transform_K is None:
-                raise ValueError('`K` must be positive for HillSingleRegulator.')
-            else:
-                warnings.warn(
-                    '`K` is negative. Please ensure the provided `transform_K` maps it to a positive value.'
-                )
-        self.regulator = regulator
-        self.v = v
-        self.transform_v = _identity if transform_v is None else transform_v
-        self.v0 = v0
-        self.transform_v0 = _identity if transform_v0 is None else transform_v0
-        self.K = K
-        self.transform_K = _identity if transform_K is None else transform_K
-        self.n = n
-        self.transform_n = _identity if transform_n is None else transform_n
-        self._requires_species = (regulator,)
-        self.regulator_idx = _regulator_idx
-
-    def _bind_to_network(self, species_map: dict[str, int]):
-        """Binds the kinetics to a network by setting the regulator index."""
-        idx = species_map[self.regulator]
-        return HillSingleRegulator(
-            regulator=self.regulator,
-            v=self.v,
-            K=self.K,
-            n=self.n,
-            v0=self.v0,
-            transform_v=self.transform_v,
-            transform_K=self.transform_K,
-            transform_n=self.transform_n,
-            transform_v0=self.transform_v0,
-            _regulator_idx=idx,
+        """Initializes the HillSingleRegulator kinetics."""
+        super().__init__(
+            regulator=regulator,
+            v=v,
+            K=K,
+            n=n,
+            v0=v0,
+            transform_v=transform_v,
+            transform_K=transform_K,
+            transform_n=transform_n,
+            transform_v0=transform_v0,
+            _regulator_idx=_regulator_idx,
         )
-
-    def propensity_fn(self, x, reactants, t=None, volume=1.0):
-        """Calculate the Hill propensity.
-
-        The propensity is calculated using a numerically stable formulation. The
-        parameter `v` is assumed to be in units of concentration/time and `K` in
-        concentration units. The result is returned in molecules/time.
-
-        Args:
-            x: The current state of the system (species counts).
-            reactants: Stoichiometry of the reactants. Unused for Hill kinetics.
-            t: The current time. Unused for Hill kinetics.
-            volume: The volume of the system.
-
-        Returns:
-            The propensity of the reaction in molecules/time.
-        """
-        X = x[self.regulator_idx]
-        v = self.transform_v(self.v)
-        v0 = self.transform_v0(self.v0)
-        K = self.transform_K(self.K)
-        n = self.transform_n(self.n)
-        # v is in conc/time, needs to be scaled by volume to get molecules/time.
-        # K is in concentration, X is in counts. Convert K to counts.
-        K_in_counts = K * volume
-        # Numerically stable formulation to avoid overflow with large n
-        # This is equivalent to v * X^n / (K^n + X^n)
-        # Add small epsilon to prevent division by zero when K is very small
-        eps = jnp.finfo(jnp.result_type(X, K_in_counts, 1.0)).eps
-        safe_K = jnp.maximum(K_in_counts, eps)
-        ratio = X / safe_K
-
-        # The expression `ratio**n / (1 + ratio**n)` is equivalent to sigmoid(n * log(ratio))
-        # and is more numerically stable. This single formulation works for both
-        # activation (n > 0) and repression (n < 0).
-        safe_ratio = jnp.maximum(ratio, eps)
-        log_arg = n * jnp.log(safe_ratio)
-        prop = nn.sigmoid(log_arg)
-
-        return (v0 * volume) + (v * volume) * prop
-
-    def ode_rate_fn(self, x, reactants, t=None, volume=1.0):
-        """Calculate the Hill ODE rate.
-
-        The rate is calculated for a deterministic ODE model. The final result
-        is returned in units of molecules/time.
-
-        Args:
-            x: The current state of the system (species counts).
-            reactants: Stoichiometry of the reactants. Unused for Hill kinetics.
-            t: The current time. Unused for Hill kinetics.
-            volume: The volume of the system.
-
-        Returns:
-            The rate of change of the species in molecules/time.
-        """
-        X = x[self.regulator_idx]
-        X_conc = X / volume
-        v = self.transform_v(self.v)
-        v0 = self.transform_v0(self.v0)
-        K = self.transform_K(self.K)
-        n = self.transform_n(self.n)
-        # Numerically stable formulation to avoid overflow with large n
-        eps = jnp.finfo(jnp.result_type(X_conc, K, 1.0)).eps
-        safe_K = jnp.maximum(K, eps)
-        ratio = X_conc / safe_K
-
-        # The expression `ratio**n / (1 + ratio**n)` is equivalent to sigmoid(n * log(ratio))
-        # and is more numerically stable. This single formulation works for both
-        # activation (n > 0) and repression (n < 0).
-        safe_ratio = jnp.maximum(ratio, eps)
-        log_arg = n * jnp.log(safe_ratio)
-        rate_in_conc_units = v * nn.sigmoid(log_arg)
-
-        return (v0 + rate_in_conc_units) * volume

@@ -9,7 +9,7 @@ import jax
 import jax.numpy as jnp
 
 from ..utils.nn import MultiLayerPerceptron
-from ._base import AbstractKinetics
+from ._base import AbstractKinetics, _replace_fields
 
 
 class MLP(AbstractKinetics):
@@ -41,7 +41,7 @@ class MLP(AbstractKinetics):
         ode_rate_fn: Calculates the ODE rate using the MLP.
     """
 
-    _input_species_idx: tuple[int, ...] | None
+    _input_species_idx: tuple[int, ...] | None = eqx.field(static=True)
     mlp: MultiLayerPerceptron | None
 
     # Hyperparameters for deferred MLP creation
@@ -50,24 +50,24 @@ class MLP(AbstractKinetics):
     _final_activation: Callable = eqx.field(static=True)
     _weight_init: Callable | None = eqx.field(static=True)
     _bias_init: Callable | None = eqx.field(static=True)
-    _mlp_init_key: jnp.ndarray | None
+    _mlp_init_key: jax.Array | None
 
     def __init__(
         self,
-        input_species: str | tuple[str, ...],
-        hidden_sizes: tuple[int, ...],
+        input_species: str | list[str] | tuple[str, ...],
+        hidden_sizes: tuple[int, ...] | list[int],
         activation: Callable = jax.nn.relu,
         final_activation: Callable = jax.nn.softplus,
         weight_init: Callable | None = None,
         bias_init: Callable | None = None,
         *,
-        key: jnp.ndarray,
+        key: jax.Array,
     ):
         """Initializes the MLP kinetics.
 
         Args:
             input_species: Species names to use as MLP inputs. Can be a single
-                string, a tuple of strings, or `"*"` to use all network species (triggers deferred initialization).
+                string, a tuple/list of strings, or `"*"` to use all network species (triggers deferred initialization).
             hidden_sizes: The number of neurons in each hidden layer.
             activation: Activation function for hidden layers.
             final_activation: Activation for the output layer.
@@ -77,7 +77,10 @@ class MLP(AbstractKinetics):
         """
         if isinstance(input_species, str):
             input_species = (input_species,)
+        else:
+            input_species = tuple(input_species)
 
+        hidden_sizes = tuple(hidden_sizes)
         self._input_species_idx = None
 
         if input_species == ('*',):
@@ -118,10 +121,11 @@ class MLP(AbstractKinetics):
                 raise ValueError(
                     'A JAX random key must be provided to initialize the MLP.'
                 )
-            # Re-initialize the class with the full list of species.
             all_species = tuple(sorted(species_map.keys()))
-            return MLP(
-                input_species=all_species,
+            indices = tuple(species_map[s] for s in all_species)
+            mlp_module = MultiLayerPerceptron(
+                in_size=len(all_species),
+                out_size='scalar',
                 hidden_sizes=self._hidden_sizes,
                 activation=self._activation,
                 final_activation=self._final_activation,
@@ -129,21 +133,21 @@ class MLP(AbstractKinetics):
                 bias_init=self._bias_init,
                 key=self._mlp_init_key,
             )
-
-        else:
-            # Use specified input species
-            indices = tuple(species_map[s] for s in self._requires_species)
-            return eqx.tree_at(
-                lambda x: x._input_species_idx,
+            return _replace_fields(
                 self,
-                indices,
-                is_leaf=lambda x: x is None,
+                mlp=mlp_module,
+                _mlp_init_key=None,
+                _requires_species=all_species,
+                _input_species_idx=indices,
             )
+
+        indices = tuple(species_map[s] for s in self._requires_species)
+        return _replace_fields(self, _input_species_idx=indices)
 
     def propensity_fn(
         self,
-        x: jnp.ndarray,
-        reactants: jnp.ndarray,
+        x: jax.Array,
+        reactants: jax.Array,
         t: float | None = None,
         volume: float = 1.0,
     ):
@@ -165,23 +169,20 @@ class MLP(AbstractKinetics):
         Raises:
             RuntimeError: If the MLP has not been initialized by binding it to a network.
         """
-        if self.mlp is None:
+        if self.mlp is None or self._input_species_idx is None:
             raise RuntimeError('MLP is not initialized. Call `_bind_to_network` first.')
 
-        if self._input_species_idx is None:
-            # Case ('*',) - use all species
+        if self._input_species_idx == tuple(range(x.shape[0])):
             inputs = x / volume
         else:
             inputs = x[jnp.array(self._input_species_idx)] / volume
-
         rate_in_conc = self.mlp(inputs)
-
         return rate_in_conc * volume
 
     def ode_rate_fn(
         self,
-        x: jnp.ndarray,
-        reactants: jnp.ndarray,
+        x: jax.Array,
+        reactants: jax.Array,
         t: float | None = None,
         volume: float = 1.0,
     ):

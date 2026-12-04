@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import abc
+import copy
 import typing
 
 import equinox as eqx
@@ -11,6 +12,17 @@ import equinox as eqx
 def _identity(val: typing.Any) -> typing.Any:
     """Module-level identity transform so static Equinox fields hash identically."""
     return val
+
+
+def _replace_fields(module: eqx.Module, **updates: typing.Any) -> typing.Any:
+    """Return a shallow copy of an Equinox module with specified fields replaced.
+
+    Works for both dynamic and `static=True` fields without re-running `__init__`.
+    """
+    clone = copy.copy(module)
+    for name, value in updates.items():
+        object.__setattr__(clone, name, value)
+    return clone
 
 
 class AbstractKinetics(eqx.Module):
