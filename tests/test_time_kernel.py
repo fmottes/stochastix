@@ -403,3 +403,46 @@ def test_clean_rejects_batch_size_two_and_handles_single_step_trajectory():
     assert cleaned.x.shape == (1, 1)
     assert cleaned.t.shape == (1,)
     assert cleaned.reactions.shape == (0,)
+
+
+def test_batched_scalar_interpolate_grad_preserves_shape_and_per_trajectory_grads():
+    """Verify batched scalar interpolate under grad does not duplicate batch dims."""
+    base = _trajectory()
+    # Create 3 distinct trajectories in a batch
+    t_batch = jnp.stack([base.t, base.t * 1.1, base.t * 0.9], axis=0)
+    x_batch = jnp.stack([base.x, base.x * 2.0, base.x * 0.5], axis=0)
+    p_batch = jnp.stack([base.propensities] * 3, axis=0)
+    r_batch = jnp.stack([base.reactions] * 3, axis=0)
+    batched = stx.SimulationResults(
+        x=x_batch,
+        t=t_batch,
+        propensities=p_batch,
+        reactions=r_batch,
+        species=base.species,
+    )
+
+    observed_shapes = []
+
+    def batched_loss(times):
+        res = eqx.tree_at(lambda r: r.t, batched, times)
+        obs = res.interpolate(jnp.array(1.2), time_kernel_bw='adaptive')
+        observed_shapes.append(obs.x.shape)
+        return jnp.sum(obs.x)
+
+    g_eager = eqx.filter_grad(batched_loss)(t_batch)
+    g_jit = eqx.filter_jit(eqx.filter_grad(batched_loss))(t_batch)
+    assert all(shape == (3, 1) for shape in observed_shapes)
+    np.testing.assert_allclose(g_eager, g_jit, rtol=1e-6, atol=1e-7)
+
+    # Must match independent per-trajectory gradients
+    expected_rows = []
+    for i in range(3):
+        single = batched[i]
+
+        def single_loss(t_i, s=single):
+            res = eqx.tree_at(lambda r: r.t, s, t_i)
+            return jnp.sum(res.interpolate(jnp.array(1.2), time_kernel_bw='adaptive').x)
+
+        expected_rows.append(eqx.filter_grad(single_loss)(t_batch[i]))
+    expected = jnp.stack(expected_rows, axis=0)
+    np.testing.assert_allclose(g_eager, expected, rtol=1e-5, atol=1e-6)

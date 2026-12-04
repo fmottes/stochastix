@@ -188,3 +188,31 @@ def test_state_kde_filter_jit_accepts_jax_scalar_time():
     grid_jit, values_jit = _kde(t)
     assert jnp.allclose(grid_eager, grid_jit)
     assert jnp.allclose(values_eager, values_jit)
+
+
+def test_state_kde_filter_jit_accepts_traced_min_max_vals():
+    results = _make_batched_results_for_time_tests()
+
+    @eqx.filter_jit
+    def _kde(lo, hi):
+        return state_kde(
+            results,
+            'A',
+            n_grid_points=8,
+            min_max_vals=(lo, hi),
+            t=2.0,
+            time_kernel_bw=0,
+        )
+
+    grid_jit, values_jit = _kde(jnp.asarray(0.0), jnp.asarray(13.0))
+    grid_ref, values_ref = state_kde(
+        results, 'A', n_grid_points=8, min_max_vals=(0.0, 13.0), t=2.0, time_kernel_bw=0
+    )
+    assert jnp.allclose(grid_jit, grid_ref)
+    assert jnp.allclose(values_jit, values_ref)
+
+
+def test_state_kde_rejects_complex_timestamp():
+    results = _make_batched_results_for_time_tests()
+    with pytest.raises(ValueError, match='scalar numeric time value'):
+        state_kde(results, 'A', t=1.0 + 2.0j, time_kernel_bw=0)

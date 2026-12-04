@@ -64,6 +64,32 @@ def _time_kernel_parameters(results, bandwidth):
     return jnp.where(valid, times, 0.0), valid, scale
 
 
+def _zero_correction_tree(
+    times: jax.Array,
+    valid: jax.Array,
+    increments: typing.Any,
+    observations: jax.Array,
+):
+    """Build exact-zero corrections anchored to `times` so vmap+jit+JVP align."""
+    out_dtype_base = jnp.result_type(times, observations)
+    # Depend on `times` via a masked zero so vmap gives primal_out the same batch
+    # axis as tangent_out when wrapped in jit (prevents duplicate batch dims).
+    zero_anchor = jnp.sum(jnp.where(valid, times, 0.0)) * jnp.asarray(
+        0.0, dtype=out_dtype_base
+    )
+
+    def _zero_leaf(dx):
+        if dx is None:
+            return None
+        dtype = jnp.result_type(dx.dtype, out_dtype_base)
+        return jnp.broadcast_to(
+            zero_anchor.astype(dtype),
+            (observations.shape[0],) + dx.shape[1:],
+        )
+
+    return jtu.tree_map(_zero_leaf, increments, is_leaf=lambda leaf: leaf is None)
+
+
 @functools.partial(jax.custom_jvp, nondiff_argnums=(5,))
 def _time_kernel_corrections_impl(
     times: jax.Array,
@@ -74,17 +100,7 @@ def _time_kernel_corrections_impl(
     adaptive: bool,
 ):
     """Return zero forward; inject time-kernel tangent/cotangent in AD."""
-    out_dtype_base = jnp.result_type(times, observations)
-
-    def _zero_leaf(dx):
-        if dx is None:
-            return None
-        return jnp.zeros(
-            (observations.shape[0],) + dx.shape[1:],
-            dtype=jnp.result_type(dx.dtype, out_dtype_base),
-        )
-
-    return jtu.tree_map(_zero_leaf, increments, is_leaf=lambda leaf: leaf is None)
+    return _zero_correction_tree(times, valid, increments, observations)
 
 
 @_time_kernel_corrections_impl.defjvp
@@ -92,17 +108,7 @@ def _time_kernel_corrections_jvp(adaptive: bool, primals, tangents):
     times, valid, scale, increments, observations = primals
     d_times, _d_valid, _d_scale, _d_increments, d_observations = tangents
 
-    out_dtype_base = jnp.result_type(times, observations)
-
-    def _zero_leaf(dx):
-        if dx is None:
-            return None
-        return jnp.zeros(
-            (observations.shape[0],) + dx.shape[1:],
-            dtype=jnp.result_type(dx.dtype, out_dtype_base),
-        )
-
-    primal_out = jtu.tree_map(_zero_leaf, increments, is_leaf=lambda leaf: leaf is None)
+    primal_out = _zero_correction_tree(times, valid, increments, observations)
 
     def _tangent_for_obs(obs_pair):
         observation, d_observation = obs_pair

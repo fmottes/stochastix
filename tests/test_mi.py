@@ -240,3 +240,34 @@ def test_state_mutual_info_filter_jit_accepts_jax_scalar_times():
     )
     jitted = _mi(t1, t2)
     assert jnp.isclose(eager, jitted)
+
+
+def test_entropy_and_mi_out_of_bounds_zero_alpha_debug_nans():
+    import jax
+
+    from stochastix.analysis import entropy
+
+    # All samples far outside [0, 5] with compact kernel and alpha=0 -> n_eff == 0
+    x1 = jnp.array([100.0, 101.0, 102.0], dtype=jnp.float32)
+    x2 = jnp.array([100.0, 101.0, 102.0], dtype=jnp.float32)
+
+    with jax.debug_nans(True):
+        h = entropy(
+            x1,
+            n_grid_points=10,
+            min_max_vals=(0.0, 5.0),
+            dirichlet_alpha=0.0,
+            kde_type='wendland_c2',
+        )
+        mi = mutual_information(
+            x1,
+            x2,
+            n_grid_points1=10,
+            n_grid_points2=10,
+            min_max_vals1=(0.0, 5.0),
+            min_max_vals2=(0.0, 5.0),
+            dirichlet_alpha=0.0,
+            kde_type='wendland_c2',
+        )
+    assert h == 0.0
+    assert mi == 0.0

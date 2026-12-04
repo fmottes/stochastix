@@ -9,6 +9,7 @@ import jax
 import jax.numpy as jnp
 
 from .._state_utils import pytree_to_state
+from ._kde_common import _KERNEL_NAMES, _resolve_dirichlet_alpha
 from ._utils import normalize_time_scalar
 from .kde_1d import kde
 
@@ -72,10 +73,9 @@ def entropy(
             f'base must be finite, positive, and not equal to 1, got {base}'
         )
 
-    valid_kde_types = ('triangular', 'exponential', 'gaussian', 'wendland_c2')
-    if kde_type not in valid_kde_types:
+    if kde_type not in _KERNEL_NAMES:
         raise ValueError(
-            f'kde_type must be one of {list(valid_kde_types)}, got {kde_type}'
+            f'kde_type must be one of {list(_KERNEL_NAMES)}, got {kde_type}'
         )
 
     # Raw soft-counts only; force KDE smoothing off defensively.
@@ -91,20 +91,16 @@ def entropy(
     )
     dtype = counts_x.dtype
     n_eff = jnp.sum(counts_x)
-
-    def _alpha_eff(n_bins: int) -> jnp.ndarray:
-        if dirichlet_kappa is not None:
-            alpha = float(dirichlet_kappa) / float(n_bins)
-        elif dirichlet_alpha is not None:
-            alpha = float(dirichlet_alpha)
-        else:
-            alpha = 0.0
-        return jnp.asarray(max(alpha, 0.0), dtype=dtype)
-
     n_bins = counts_x.size
-    alpha = _alpha_eff(n_bins)
+    alpha = jnp.asarray(
+        _resolve_dirichlet_alpha(n_bins, dirichlet_alpha, dirichlet_kappa),
+        dtype=dtype,
+    )
     denom = n_eff + alpha * jnp.asarray(n_bins, dtype=dtype)
-    q_x = (counts_x + alpha) / denom
+    safe_denom = jnp.where(denom > 0, denom, jnp.asarray(1.0, dtype=dtype))
+    q_x = jnp.where(
+        denom > 0, (counts_x + alpha) / safe_denom, jnp.asarray(0.0, dtype=dtype)
+    )
 
     support = q_x > 0
     log_q_x = jnp.log(jnp.where(support, q_x, 1.0))

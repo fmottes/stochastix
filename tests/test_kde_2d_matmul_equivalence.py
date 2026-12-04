@@ -112,3 +112,170 @@ def test_kde_2d_probs_matches_old_broadcast_reference(
     )
 
     assert jnp.allclose(got, expected, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize('kernel', ['triangular', 'wendland_c2'])
+@pytest.mark.parametrize('bw', [0.8, 1.0, 1.5, 2.3])
+@pytest.mark.parametrize('weighted', [False, True])
+def test_compact_local_stencil_matches_dense_values_and_grads(
+    kernel: str, bw: float, weighted: bool
+):
+    import jax
+
+    kde_1d_module = importlib.import_module('stochastix.analysis.kde_1d')
+
+    # Include interior, boundary, exact grid points, and out-of-bounds samples
+    x1 = jnp.array([-5.0, 0.0, 0.3, 4.7, 10.0, 15.0, 25.0, 40.0], dtype=jnp.float32)
+    x2 = jnp.array([25.0, 19.9, 10.0, 5.2, 0.0, -3.0, 12.5, 7.1], dtype=jnp.float32)
+    w = (
+        jnp.array([1.0, 0.5, 2.0, 1.5, 0.8, 1.2, 0.4, 3.0], dtype=jnp.float32)
+        if weighted
+        else None
+    )
+    grid1 = jnp.linspace(0.0, 20.0, 41, dtype=jnp.float32)
+    grid2 = jnp.linspace(0.0, 20.0, 35, dtype=jnp.float32)
+    gs1 = grid1[1] - grid1[0]
+    gs2 = grid2[1] - grid2[0]
+    bw_arr = jnp.asarray(bw, dtype=jnp.float32)
+    alpha = jnp.asarray(0.05, dtype=jnp.float32)
+    kfn = kde_1d_module._resolve_kernel_function(kernel)
+    radius = kde_1d_module._local_stencil_radius(kernel, bw)
+    assert radius is not None
+
+    with jax.debug_nans(True):
+        # 1D parity (values + grads)
+        v1_dense = kde_1d_module._probs(
+            x1, grid1, w, gs1, bw_arr, alpha, density=True, kernel_fn=kfn
+        )
+        v1_local = kde_1d_module._probs_local(
+            x1,
+            grid1,
+            w,
+            gs1,
+            bw_arr,
+            alpha,
+            density=True,
+            radius=radius,
+            kernel_fn=kfn,
+        )
+        assert jnp.allclose(v1_local, v1_dense, rtol=1e-5, atol=1e-6)
+
+        probe1 = jnp.linspace(0.1, 1.0, grid1.size, dtype=jnp.float32)
+        g1_dense = jax.grad(
+            lambda z: jnp.dot(
+                kde_1d_module._probs(
+                    z, grid1, w, gs1, bw_arr, alpha, density=True, kernel_fn=kfn
+                ),
+                probe1,
+            )
+        )(x1)
+        g1_local = jax.grad(
+            lambda z: jnp.dot(
+                kde_1d_module._probs_local(
+                    z,
+                    grid1,
+                    w,
+                    gs1,
+                    bw_arr,
+                    alpha,
+                    density=True,
+                    radius=radius,
+                    kernel_fn=kfn,
+                ),
+                probe1,
+            )
+        )(x1)
+        assert jnp.allclose(g1_local, g1_dense, rtol=1e-4, atol=1e-5)
+
+        # 2D parity (values + grads)
+        v2_dense = kde_2d_module._probs(
+            x1,
+            x2,
+            grid1,
+            grid2,
+            w,
+            gs1,
+            gs2,
+            bw_arr,
+            alpha,
+            density=True,
+            kernel_fn=kfn,
+        )
+        v2_local = kde_2d_module._probs_local(
+            x1,
+            x2,
+            grid1,
+            grid2,
+            w,
+            gs1,
+            gs2,
+            bw_arr,
+            alpha,
+            density=True,
+            radius=radius,
+            kernel_fn=kfn,
+        )
+        assert jnp.allclose(v2_local, v2_dense, rtol=1e-5, atol=1e-6)
+
+        probe2 = jnp.linspace(
+            0.1, 1.0, grid1.size * grid2.size, dtype=jnp.float32
+        ).reshape(grid1.size, grid2.size)
+        g2_dense = jax.grad(
+            lambda z: jnp.sum(
+                kde_2d_module._probs(
+                    z[0],
+                    z[1],
+                    grid1,
+                    grid2,
+                    w,
+                    gs1,
+                    gs2,
+                    bw_arr,
+                    alpha,
+                    density=True,
+                    kernel_fn=kfn,
+                )
+                * probe2
+            )
+        )((x1, x2))
+        g2_local = jax.grad(
+            lambda z: jnp.sum(
+                kde_2d_module._probs_local(
+                    z[0],
+                    z[1],
+                    grid1,
+                    grid2,
+                    w,
+                    gs1,
+                    gs2,
+                    bw_arr,
+                    alpha,
+                    density=True,
+                    radius=radius,
+                    kernel_fn=kfn,
+                )
+                * probe2
+            )
+        )((x1, x2))
+        assert jnp.allclose(g2_local[0], g2_dense[0], rtol=1e-4, atol=1e-5)
+        assert jnp.allclose(g2_local[1], g2_dense[1], rtol=1e-4, atol=1e-5)
+
+
+def test_wendland_c2_propagates_nan_and_handles_inf():
+    kde_1d_module = importlib.import_module('stochastix.analysis.kde_1d')
+
+    _, vals_nan = kde_1d_module.kde(
+        jnp.array([1.0, jnp.nan, 3.0]),
+        n_grid_points=20,
+        min_max_vals=(0.0, 10.0),
+        kernel='wendland_c2',
+    )
+    assert jnp.all(jnp.isnan(vals_nan))
+
+    _, vals_inf = kde_1d_module.kde(
+        jnp.array([1.0, jnp.inf, -jnp.inf, 3.0]),
+        n_grid_points=20,
+        min_max_vals=(0.0, 10.0),
+        kernel='wendland_c2',
+    )
+    assert jnp.all(jnp.isfinite(vals_inf))

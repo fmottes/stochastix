@@ -5,79 +5,58 @@ from __future__ import annotations
 import typing
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 
-KDE2DKernel = typing.Literal['triangular', 'exponential', 'gaussian', 'wendland_c2']
-_KERNEL_NAMES = ('triangular', 'exponential', 'gaussian', 'wendland_c2')
+from ._kde_common import (
+    _KERNEL_NAMES,
+    KDEKernel,
+    _build_grid,
+    _local_stencil_radius,
+    _local_stencil_weights_1d,
+    _nan_probe,
+    _resolve_dirichlet_alpha,
+    _resolve_kernel_function,
+)
+
+KDE2DKernel = KDEKernel
 
 
-def _triangular_kernel(dist: jnp.ndarray, dtype: typing.Any) -> jnp.ndarray:
-    return jnp.maximum(jnp.asarray(0.0, dtype), jnp.asarray(1.0, dtype) - dist)
+def _finalize_2d_counts(
+    counts: jax.Array,
+    grid_step1_data: jax.Array,
+    grid_step2_data: jax.Array,
+    alpha_eff_data: jax.Array,
+    *,
+    density: bool,
+) -> jax.Array:
+    if not density:
+        return counts
 
-
-def _exponential_kernel(dist: jnp.ndarray, _dtype: typing.Any) -> jnp.ndarray:
-    return jnp.exp(-dist)
-
-
-def _gaussian_kernel(dist: jnp.ndarray, _dtype: typing.Any) -> jnp.ndarray:
-    return jnp.exp(-0.5 * (dist * dist))
-
-
-def _wendland_c2_kernel(dist: jnp.ndarray, dtype: typing.Any) -> jnp.ndarray:
-    r = jnp.clip(dist, jnp.asarray(0.0, dtype), jnp.asarray(1.0, dtype))
-    return jnp.where(
-        dist < jnp.asarray(1.0, dtype),
-        (jnp.asarray(1.0, dtype) - r) ** 4
-        * (jnp.asarray(4.0, dtype) * r + jnp.asarray(1.0, dtype)),
-        jnp.asarray(0.0, dtype),
-    )
-
-
-def _resolve_dirichlet_alpha(
-    n_grid_points1: int,
-    n_grid_points2: int,
-    dirichlet_alpha: float | None,
-    dirichlet_kappa: float | None,
-) -> float:
-    n_total_bins = n_grid_points1 * n_grid_points2
-    if dirichlet_kappa is not None:
-        alpha_eff = float(dirichlet_kappa) / float(n_total_bins)
-    elif dirichlet_alpha is not None:
-        alpha_eff = float(dirichlet_alpha)
-    else:
-        alpha_eff = 0.0
-    return max(alpha_eff, 0.0)
-
-
-def _resolve_kernel_function(
-    kernel: KDE2DKernel,
-) -> typing.Callable[[jnp.ndarray, typing.Any], jnp.ndarray]:
-    kernel_functions: dict[
-        str, typing.Callable[[jnp.ndarray, typing.Any], jnp.ndarray]
-    ] = {
-        'triangular': _triangular_kernel,
-        'exponential': _exponential_kernel,
-        'gaussian': _gaussian_kernel,
-        'wendland_c2': _wendland_c2_kernel,
-    }
-    return kernel_functions[kernel]
+    n_eff = jnp.sum(counts)
+    alpha = jnp.asarray(alpha_eff_data, dtype=counts.dtype)
+    n_bins = jnp.asarray(counts.size, dtype=counts.dtype)
+    denom = n_eff + alpha * n_bins
+    denom = jnp.where(denom > 0, denom, jnp.asarray(1.0, dtype=counts.dtype))
+    pmf_smoothed = (counts + alpha) / denom
+    return pmf_smoothed / (grid_step1_data * grid_step2_data)
 
 
 @eqx.filter_jit
 def _probs(
-    x1_data: jnp.ndarray,
-    x2_data: jnp.ndarray,
-    grid1_data: jnp.ndarray,
-    grid2_data: jnp.ndarray,
-    w_data: jnp.ndarray | None,
-    grid_step1_data: jnp.ndarray,
-    grid_step2_data: jnp.ndarray,
-    bw_data: jnp.ndarray,
-    alpha_eff_data: jnp.ndarray,
+    x1_data: jax.Array,
+    x2_data: jax.Array,
+    grid1_data: jax.Array,
+    grid2_data: jax.Array,
+    w_data: jax.Array | None,
+    grid_step1_data: jax.Array,
+    grid_step2_data: jax.Array,
+    bw_data: jax.Array,
+    alpha_eff_data: jax.Array,
     *,
     density: bool,
-    kernel_fn: typing.Callable[[jnp.ndarray, typing.Any], jnp.ndarray],
-) -> jnp.ndarray:
+    kernel_fn: typing.Callable[[jax.Array, typing.Any], jax.Array],
+) -> jax.Array:
     x1_b = x1_data[:, None]
     grid1_b = grid1_data[None, :]
     x2_b = x2_data[:, None]
@@ -112,33 +91,81 @@ def _probs(
     else:
         counts = (kernel_vals1 * w_data[:, None]).T @ kernel_vals2
 
-    if not density:
-        return counts
+    return _finalize_2d_counts(
+        counts, grid_step1_data, grid_step2_data, alpha_eff_data, density=density
+    )
 
-    n_eff = jnp.sum(counts)
-    alpha = jnp.asarray(alpha_eff_data, dtype=counts.dtype)
-    n_bins = jnp.asarray(counts.size, dtype=counts.dtype)
-    denom = n_eff + alpha * n_bins
-    denom = jnp.where(denom > 0, denom, jnp.asarray(1.0, dtype=counts.dtype))
-    pmf_smoothed = (counts + alpha) / denom
-    return pmf_smoothed / (grid_step1_data * grid_step2_data)
+
+@eqx.filter_jit
+def _probs_local(
+    x1_data: jax.Array,
+    x2_data: jax.Array,
+    grid1_data: jax.Array,
+    grid2_data: jax.Array,
+    w_data: jax.Array | None,
+    grid_step1_data: jax.Array,
+    grid_step2_data: jax.Array,
+    bw_data: jax.Array,
+    alpha_eff_data: jax.Array,
+    *,
+    density: bool,
+    radius: int,
+    kernel_fn: typing.Callable[[jax.Array, typing.Any], jax.Array],
+) -> jax.Array:
+    safe_idx1, k_vals1 = _local_stencil_weights_1d(
+        x1_data,
+        grid1_data,
+        grid_step1_data,
+        bw_data,
+        radius=radius,
+        kernel_fn=kernel_fn,
+    )
+    safe_idx2, k_vals2 = _local_stencil_weights_1d(
+        x2_data,
+        grid2_data,
+        grid_step2_data,
+        bw_data,
+        radius=radius,
+        kernel_fn=kernel_fn,
+    )
+
+    if w_data is not None:
+        k_vals1 = k_vals1 * w_data[:, None]
+
+    k1 = grid1_data.shape[0]
+    k2 = grid2_data.shape[0]
+    joint_vals = k_vals1[:, :, None] * k_vals2[:, None, :]
+    flat_idx = safe_idx1[:, :, None] * k2 + safe_idx2[:, None, :]
+    counts = (
+        jnp.zeros((k1 * k2,), dtype=joint_vals.dtype)
+        .at[flat_idx]
+        .add(joint_vals)
+        .reshape(k1, k2)
+    )
+    counts = (
+        counts + _nan_probe(x1_data, counts.dtype) + _nan_probe(x2_data, counts.dtype)
+    )
+
+    return _finalize_2d_counts(
+        counts, grid_step1_data, grid_step2_data, alpha_eff_data, density=density
+    )
 
 
 def kde_2d(
-    x1: jnp.ndarray,
-    x2: jnp.ndarray,
+    x1: jax.Array,
+    x2: jax.Array,
     n_grid_points1: int | None = None,
     n_grid_points2: int | None = None,
     min_max_vals1: tuple[float, float] | None = None,
     min_max_vals2: tuple[float, float] | None = None,
     density: bool = True,
-    weights: jnp.ndarray | None = None,
+    weights: jax.Array | None = None,
     bw_multiplier: float = 1.0,
     *,
     kernel: KDE2DKernel = 'wendland_c2',
     dirichlet_alpha: float | None = 0.1,
     dirichlet_kappa: float | None = None,
-) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Compute a 2D JAX-compatible KDE with selectable kernel.
 
     This computes a JAX-compatible 2D KDE using a product of two 1D kernels
@@ -208,6 +235,7 @@ def kde_2d(
         ValueError: If ``x1`` and ``x2`` do not have the same length.
         ValueError: If ``weights`` length does not match ``x1``/``x2`` length.
         ValueError: If ``kernel`` is not a supported kernel name.
+        ValueError: If grid parameters are invalid.
     """
     x1 = jnp.asarray(x1).reshape(-1)
     x2 = jnp.asarray(x2).reshape(-1)
@@ -220,82 +248,78 @@ def kde_2d(
     if kernel not in _KERNEL_NAMES:
         raise ValueError(f'kernel must be one of {_KERNEL_NAMES}, got {kernel!r}')
 
-    if min_max_vals1 is None:
-        min_val1 = jnp.floor(jnp.min(x1))
-        max_val1 = jnp.ceil(jnp.max(x1))
-    else:
-        min_val1, max_val1 = min_max_vals1
-
-    if n_grid_points1 is None:
-        n_grid_points1 = int(max_val1 - min_val1) + 1 if max_val1 >= min_val1 else 1
-
-    grid1 = jnp.linspace(min_val1, max_val1, int(n_grid_points1))
-
-    if min_max_vals2 is None:
-        min_val2 = jnp.floor(jnp.min(x2))
-        max_val2 = jnp.ceil(jnp.max(x2))
-    else:
-        min_val2, max_val2 = min_max_vals2
-
-    if n_grid_points2 is None:
-        n_grid_points2 = int(max_val2 - min_val2) + 1 if max_val2 >= min_val2 else 1
-
-    grid2 = jnp.linspace(min_val2, max_val2, int(n_grid_points2))
-
-    if int(n_grid_points1) > 1:
-        grid_step1 = grid1[1] - grid1[0]
-    else:
-        grid_step1 = jnp.asarray(1.0, dtype=grid1.dtype)
-    grid_step1 = jnp.maximum(grid_step1, jnp.asarray(1e-6, dtype=grid1.dtype))
-
-    if int(n_grid_points2) > 1:
-        grid_step2 = grid2[1] - grid2[0]
-    else:
-        grid_step2 = jnp.asarray(1.0, dtype=grid2.dtype)
-    grid_step2 = jnp.maximum(grid_step2, jnp.asarray(1e-6, dtype=grid2.dtype))
+    grid1, grid_step1, n_points1, is_uniform_positive1 = _build_grid(
+        x1, n_grid_points=n_grid_points1, min_max_vals=min_max_vals1
+    )
+    grid2, grid_step2, n_points2, is_uniform_positive2 = _build_grid(
+        x2, n_grid_points=n_grid_points2, min_max_vals=min_max_vals2
+    )
 
     bw = jnp.maximum(
         jnp.asarray(bw_multiplier, dtype=grid1.dtype),
         jnp.asarray(1e-6, dtype=grid1.dtype),
     )
     alpha_eff = _resolve_dirichlet_alpha(
-        n_grid_points1=int(n_grid_points1),
-        n_grid_points2=int(n_grid_points2),
+        n_total_bins=n_points1 * n_points2,
         dirichlet_alpha=dirichlet_alpha,
         dirichlet_kappa=dirichlet_kappa,
     )
     kernel_fn = _resolve_kernel_function(kernel)
 
-    values = _probs(
-        x1_data=x1,
-        x2_data=x2,
-        grid1_data=grid1,
-        grid2_data=grid2,
-        w_data=w,
-        grid_step1_data=grid_step1,
-        grid_step2_data=grid_step2,
-        bw_data=bw,
-        alpha_eff_data=jnp.asarray(alpha_eff, dtype=grid1.dtype),
-        density=density,
-        kernel_fn=kernel_fn,
+    radius = _local_stencil_radius(kernel, bw_multiplier)
+    stencil_width = 0 if radius is None else (2 * radius + 1)
+    use_local = (
+        radius is not None
+        and is_uniform_positive1
+        and is_uniform_positive2
+        and (stencil_width * stencil_width * 4) < (n_points1 * n_points2)
     )
+    if use_local:
+        values = _probs_local(
+            x1_data=x1,
+            x2_data=x2,
+            grid1_data=grid1,
+            grid2_data=grid2,
+            w_data=w,
+            grid_step1_data=grid_step1,
+            grid_step2_data=grid_step2,
+            bw_data=bw,
+            alpha_eff_data=jnp.asarray(alpha_eff, dtype=grid1.dtype),
+            density=density,
+            radius=radius,
+            kernel_fn=kernel_fn,
+        )
+    else:
+        values = _probs(
+            x1_data=x1,
+            x2_data=x2,
+            grid1_data=grid1,
+            grid2_data=grid2,
+            w_data=w,
+            grid_step1_data=grid_step1,
+            grid_step2_data=grid_step2,
+            bw_data=bw,
+            alpha_eff_data=jnp.asarray(alpha_eff, dtype=grid1.dtype),
+            density=density,
+            kernel_fn=kernel_fn,
+        )
     return grid1, grid2, values
 
 
 def kde_triangular_2d(
-    x1: jnp.ndarray,
-    x2: jnp.ndarray,
+    x1: jax.Array,
+    x2: jax.Array,
     n_grid_points1: int | None = None,
     n_grid_points2: int | None = None,
     min_max_vals1: tuple[float, float] | None = None,
     min_max_vals2: tuple[float, float] | None = None,
     density: bool = True,
-    weights: jnp.ndarray | None = None,
+    weights: jax.Array | None = None,
     bw_multiplier: float = 1.0,
     *,
     dirichlet_alpha: float | None = 0.1,
     dirichlet_kappa: float | None = None,
-) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Backward-compatible triangular specialization of ``kde_2d``."""
     return kde_2d(
         x1=x1,
@@ -314,19 +338,19 @@ def kde_triangular_2d(
 
 
 def kde_exponential_2d(
-    x1: jnp.ndarray,
-    x2: jnp.ndarray,
+    x1: jax.Array,
+    x2: jax.Array,
     n_grid_points1: int | None = None,
     n_grid_points2: int | None = None,
     min_max_vals1: tuple[float, float] | None = None,
     min_max_vals2: tuple[float, float] | None = None,
     density: bool = True,
-    weights: jnp.ndarray | None = None,
+    weights: jax.Array | None = None,
     bw_multiplier: float = 1.0,
     *,
     dirichlet_alpha: float | None = 0.1,
     dirichlet_kappa: float | None = None,
-) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Backward-compatible exponential specialization of ``kde_2d``."""
     return kde_2d(
         x1=x1,
@@ -345,19 +369,19 @@ def kde_exponential_2d(
 
 
 def kde_gaussian_2d(
-    x1: jnp.ndarray,
-    x2: jnp.ndarray,
+    x1: jax.Array,
+    x2: jax.Array,
     n_grid_points1: int | None = None,
     n_grid_points2: int | None = None,
     min_max_vals1: tuple[float, float] | None = None,
     min_max_vals2: tuple[float, float] | None = None,
     density: bool = True,
-    weights: jnp.ndarray | None = None,
+    weights: jax.Array | None = None,
     bw_multiplier: float = 1.0,
     *,
     dirichlet_alpha: float | None = 0.1,
     dirichlet_kappa: float | None = None,
-) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Backward-compatible Gaussian specialization of ``kde_2d``."""
     return kde_2d(
         x1=x1,
@@ -376,19 +400,19 @@ def kde_gaussian_2d(
 
 
 def kde_wendland_c2_2d(
-    x1: jnp.ndarray,
-    x2: jnp.ndarray,
+    x1: jax.Array,
+    x2: jax.Array,
     n_grid_points1: int | None = None,
     n_grid_points2: int | None = None,
     min_max_vals1: tuple[float, float] | None = None,
     min_max_vals2: tuple[float, float] | None = None,
     density: bool = True,
-    weights: jnp.ndarray | None = None,
+    weights: jax.Array | None = None,
     bw_multiplier: float = 1.0,
     *,
     dirichlet_alpha: float | None = 0.1,
     dirichlet_kappa: float | None = None,
-) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Backward-compatible Wendland C2 specialization of ``kde_2d``."""
     return kde_2d(
         x1=x1,

@@ -123,3 +123,45 @@ def test_constant_cross_correlation_with_adaptive_time_kernel_has_finite_gradien
     assert value == 0
     assert jnp.all(jnp.isfinite(gradient.x))
     assert jnp.all(jnp.isfinite(gradient.t))
+
+
+def test_fft_correlation_matches_direct_correlate_and_avoids_norm_overflow():
+    from stochastix.analysis.corr import _autocorr_1d
+
+    n = 257  # Above FFT crossover threshold
+    t = jnp.linspace(0.0, 10.0, n)
+    x1 = jnp.sin(t) + 0.3 * jnp.cos(3.0 * t)
+    x2 = jnp.cos(2.0 * t) - 0.5 * jnp.sin(t)
+
+    # Autocorrelation parity
+    ac_fft = _autocorr_1d(x1)
+    x1_c = x1 - jnp.mean(x1)
+    ac_ref = jnp.correlate(x1_c, x1_c, mode='full')[n - 1 :] / jnp.sum(x1_c**2)
+    np.testing.assert_allclose(ac_fft, ac_ref, rtol=1e-5, atol=1e-5)
+
+    # Cross-correlation parity
+    cc_fft, n_out = _cross_corr_1d(x1, x2)
+    assert n_out == n
+    x2_c = x2 - jnp.mean(x2)
+    cc_ref = jnp.correlate(x1_c, x2_c, mode='full') / (
+        jnp.sqrt(jnp.sum(x1_c**2)) * jnp.sqrt(jnp.sum(x2_c**2))
+    )
+    np.testing.assert_allclose(cc_fft, cc_ref, rtol=1e-5, atol=1e-5)
+
+    # Large-magnitude signal should not overflow norm1_sq * norm2_sq in float32
+    cc_large, _ = _cross_corr_1d(x1 * 1e12, x2 * 1e12)
+    assert jnp.all(jnp.isfinite(cc_large))
+    np.testing.assert_allclose(cc_large, cc_ref, rtol=1e-4, atol=1e-4)
+
+
+def test_correlation_input_validation(dummy_results):
+    with pytest.raises(ValueError, match='at least 2'):
+        autocorrelation(dummy_results, n_points=1, time_kernel_bw=0)
+    with pytest.raises(ValueError, match='at least 2'):
+        cross_correlation(dummy_results, 'sin', 'cos', n_points=1, time_kernel_bw=0)
+
+    batched = eqx.filter_vmap(lambda _: dummy_results)(jnp.arange(2))
+    with pytest.raises(ValueError, match='single trajectory'):
+        autocorrelation(batched, time_kernel_bw=0)
+    with pytest.raises(ValueError, match='single trajectory'):
+        cross_correlation(batched, 'sin', 'cos', time_kernel_bw=0)

@@ -9,6 +9,7 @@ import jax
 import jax.numpy as jnp
 
 from .._state_utils import pytree_to_state
+from ._kde_common import _KERNEL_NAMES, _resolve_dirichlet_alpha
 from ._utils import normalize_time_scalar
 from .kde_2d import kde_2d
 
@@ -83,10 +84,9 @@ def mutual_information(
             f'base must be finite, positive, and not equal to 1, got {base}'
         )
 
-    valid_kde_types = ('triangular', 'exponential', 'gaussian', 'wendland_c2')
-    if kde_type not in valid_kde_types:
+    if kde_type not in _KERNEL_NAMES:
         raise ValueError(
-            f'kde_type must be one of {list(valid_kde_types)}, got {kde_type}'
+            f'kde_type must be one of {list(_KERNEL_NAMES)}, got {kde_type}'
         )
 
     # Raw joint soft-counts only; force KDE smoothing off defensively.
@@ -106,21 +106,17 @@ def mutual_information(
     dtype = counts_xy.dtype
     n_eff = jnp.sum(counts_xy)
 
-    def _alpha_eff(n_bins: int) -> jnp.ndarray:
-        # Joint-only Dirichlet smoothing parameter (per-bin).
-        if dirichlet_kappa is not None:
-            alpha = float(dirichlet_kappa) / float(n_bins)
-        elif dirichlet_alpha is not None:
-            alpha = float(dirichlet_alpha)
-        else:
-            alpha = 0.0
-        return jnp.asarray(max(alpha, 0.0), dtype=dtype)
-
     # Joint pmf with K=K1*K2-bin smoothing (or none if alpha==0).
     n_bins = counts_xy.size
-    alpha = _alpha_eff(n_bins)
+    alpha = jnp.asarray(
+        _resolve_dirichlet_alpha(n_bins, dirichlet_alpha, dirichlet_kappa),
+        dtype=dtype,
+    )
     denom = n_eff + alpha * jnp.asarray(n_bins, dtype=dtype)
-    q_xy = (counts_xy + alpha) / denom
+    safe_denom = jnp.where(denom > 0, denom, jnp.asarray(1.0, dtype=dtype))
+    q_xy = jnp.where(
+        denom > 0, (counts_xy + alpha) / safe_denom, jnp.asarray(0.0, dtype=dtype)
+    )
 
     # Marginals derived from the same joint pmf -> true KL-based MI.
     q_x = jnp.sum(q_xy, axis=1)
@@ -230,12 +226,11 @@ def state_mutual_info(
     t1 = normalize_time_scalar(t1, arg_name='species_at_t[0][1]')
     t2 = normalize_time_scalar(t2, arg_name='species_at_t[1][1]')
 
-    observed1 = results.interpolate(t1, time_kernel_bw=time_kernel_bw)
-    x1 = pytree_to_state(observed1.x, results.species)[:, s1_idx]
-    # Re-interpolate even if t1==t2 for simplicity and to handle
-    # the case where results.interpolate is not memoized.
-    observed2 = results.interpolate(t2, time_kernel_bw=time_kernel_bw)
-    x2 = pytree_to_state(observed2.x, results.species)[:, s2_idx]
+    t_pair = jnp.stack([t1, t2])
+    observed = results.interpolate(t_pair, time_kernel_bw=time_kernel_bw)
+    x = pytree_to_state(observed.x, results.species)
+    x1 = x[:, 0, s1_idx]
+    x2 = x[:, 1, s2_idx]
 
     return mutual_information(
         x1,
