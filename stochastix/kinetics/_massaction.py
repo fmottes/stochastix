@@ -9,7 +9,7 @@ import jax
 import jax.numpy as jnp
 from jax.lax import lgamma
 
-from ._base import AbstractKinetics
+from ._base import AbstractKinetics, _identity
 
 
 class Constant(AbstractKinetics):
@@ -29,11 +29,10 @@ class Constant(AbstractKinetics):
         ode_rate_fn: Computes the constant deterministic rate.
     """
 
-    k: float | jnp.ndarray
+    k: float | jax.Array
     transform: Callable = eqx.field(static=True)
-    _requires_species: tuple[str, ...] = eqx.field(static=True)
 
-    def __init__(self, k: float, transform: Callable | None = None):
+    def __init__(self, k: float | jax.Array, transform: Callable | None = None):
         """Initializes the Constant kinetics.
 
         Args:
@@ -42,7 +41,7 @@ class Constant(AbstractKinetics):
                 used, e.g., `jnp.exp` for log-rates. Defaults to the identity function.
         """
         self.k = k
-        self.transform = (lambda val: val) if transform is None else transform
+        self.transform = _identity if transform is None else transform
         self._requires_species = ()
 
     def propensity_fn(self, x, reactants, t=None, volume=1.0):
@@ -58,9 +57,10 @@ class Constant(AbstractKinetics):
             volume: The system volume (unused).
 
         Returns:
-            The rate constant `k` as a float.
+            The rate constant `k` as a floating-point scalar/array.
         """
-        return self.transform(self.k)
+        val = self.transform(self.k)
+        return jnp.asarray(val, dtype=jnp.result_type(val, float))
 
     def ode_rate_fn(self, x, reactants, t=None, volume=1.0):
         """Computes the constant deterministic rate.
@@ -75,9 +75,10 @@ class Constant(AbstractKinetics):
             volume: The system volume (unused).
 
         Returns:
-            The rate constant `k` as a float.
+            The rate constant `k` as a floating-point scalar/array.
         """
-        return self.transform(self.k)
+        val = self.transform(self.k)
+        return jnp.asarray(val, dtype=jnp.result_type(val, float))
 
 
 class MassAction(AbstractKinetics):
@@ -102,11 +103,10 @@ class MassAction(AbstractKinetics):
         ode_rate_fn: Computes the deterministic mass-action rate.
     """
 
-    k: float | jnp.ndarray
+    k: float | jax.Array
     transform: Callable = eqx.field(static=True)
-    _requires_species: tuple[str, ...] = eqx.field(static=True)
 
-    def __init__(self, k: float, transform: Callable | None = None):
+    def __init__(self, k: float | jax.Array, transform: Callable | None = None):
         """Initializes the MassAction kinetics.
 
         Args:
@@ -115,19 +115,26 @@ class MassAction(AbstractKinetics):
                 used, e.g., `jnp.exp` for log-rates. Defaults to the identity function.
         """
         self.k = k
-        self.transform = (lambda val: val) if transform is None else transform
+        self.transform = _identity if transform is None else transform
         self._requires_species = ()
 
     @staticmethod
     def _binom(n, k):
-        """Computes the binomial coefficient C(n, k)."""
-        # Use jax.lax.cond to avoid evaluating the lgamma branch when k > n,
-        # which would produce NaNs. `cond` provides true short-circuiting.
-        return jax.lax.cond(
-            k > n,
-            lambda: 0.0,
-            lambda: jnp.exp(lgamma(n + 1.0) - lgamma(k + 1.0) - lgamma(n - k + 1.0)),
+        """Computes the binomial coefficient C(n, k).
+
+        Returns 1.0 when k == 0 regardless of n (so unrelated negative species
+        counts do not zero out propensities), 0.0 when k > n, and the standard
+        log-gamma binomial otherwise. Uses safe inputs before lgamma so vmap
+        never evaluates lgamma at negative integers.
+        """
+        is_zero = k == 0.0
+        valid = (~is_zero) & (k <= n)
+        safe_n = jnp.where(valid, n, 1.0)
+        safe_k = jnp.where(valid, k, 0.0)
+        binom_val = jnp.exp(
+            lgamma(safe_n + 1.0) - lgamma(safe_k + 1.0) - lgamma(safe_n - safe_k + 1.0)
         )
+        return jnp.where(is_zero, 1.0, jnp.where(valid, binom_val, 0.0))
 
     def propensity_fn(self, x, reactants, t=None, volume=1.0):
         """Computes the stochastic mass-action propensity.
@@ -145,10 +152,7 @@ class MassAction(AbstractKinetics):
             The stochastic propensity value.
         """
         k = self.transform(self.k)
-        order = jnp.sum(reactants)
-        # Apply volume correction for macroscopic rate constants
-        k_corrected = k * jnp.power(volume, 1 - order)
-        return k_corrected * jnp.prod(jax.vmap(self._binom)(x, reactants))
+        return mass_action_propensity(k, x, reactants, volume=volume)
 
     def ode_rate_fn(self, x, reactants, t=None, volume=1.0):
         """Computes the deterministic mass-action rate.
@@ -166,24 +170,25 @@ class MassAction(AbstractKinetics):
             The deterministic rate in molecules per unit time.
         """
         k = self.transform(self.k)
-        # Convert species counts to concentrations for the rate law
-        concentrations = x / volume
-        # The rate law is k * product(concentrations^reactants)
-        # This gives rate in concentration/time. We multiply by volume
-        # to get rate in molecules/time, consistent with the S-matrix.
-        rate_in_conc_units = k * jnp.prod(concentrations**reactants)
-        return rate_in_conc_units * volume
+        return mass_action_ode_rate(k, x, reactants, volume=volume)
 
 
 ### Mass Action explicit functions utilities
 
 
+def _safe_conc_pow(concentrations: jax.Array, reactants: jax.Array) -> jax.Array:
+    """Compute concentrations**reactants safely without 0**0 NaN gradients."""
+    is_zero = reactants == 0.0
+    safe_c = jnp.where(is_zero, 1.0, concentrations)
+    return jnp.where(is_zero, 1.0, safe_c**reactants)
+
+
 def mass_action_propensity(
-    rate_constant: float | jnp.floating,
-    x: jnp.ndarray,
-    reactants: jnp.ndarray,
-    volume: float | jnp.floating = 1.0,
-) -> jnp.ndarray:
+    rate_constant: float | jax.Array,
+    x: jax.Array,
+    reactants: jax.Array,
+    volume: float | jax.Array = 1.0,
+) -> jax.Array:
     """Compute the mass action propensity.
 
     Args:
@@ -198,20 +203,43 @@ def mass_action_propensity(
     return k_corrected * jnp.prod(jax.vmap(MassAction._binom)(x, reactants))
 
 
+def _mass_action_propensity_low_order2_unchecked(
+    rate_constant: float | jax.Array,
+    x: jax.Array,
+    reactants: jax.Array,
+    volume: float | jax.Array = 1.0,
+) -> jax.Array:
+    """Unchecked fast mass-action propensity for statically verified {0, 1, 2} coeffs."""
+    dtype = jnp.result_type(x, float)
+    x = jnp.asarray(x, dtype=dtype)
+    reactants = jnp.asarray(reactants, dtype=dtype)
+    order = jnp.sum(reactants)
+    k_corrected = rate_constant * jnp.power(volume, 1.0 - order)
+    term_1 = jnp.where(x >= 1.0, x, 0.0)
+    term_2 = jnp.where(x >= 2.0, 0.5 * x * (x - 1.0), 0.0)
+    terms = jnp.where(
+        reactants == 0.0,
+        1.0,
+        jnp.where(reactants == 1.0, term_1, term_2),
+    )
+    return k_corrected * jnp.prod(terms)
+
+
 def mass_action_propensity_low_order2(
-    rate_constant: float | jnp.floating,
-    x: jnp.ndarray,
-    reactants: jnp.ndarray,
-    volume: float | jnp.floating = 1.0,
-) -> jnp.ndarray:
+    rate_constant: float | jax.Array,
+    x: jax.Array,
+    reactants: jax.Array,
+    volume: float | jax.Array = 1.0,
+) -> jax.Array:
     """Compute mass action propensity optimized for reactant stoichiometries <= 2.
 
     This kernel is intended for networks where all reactant stoichiometric
     coefficients are integers in {0, 1, 2}. It uses closed-form combinatorial
     terms and falls back to the generic binomial for unexpected coefficients.
     """
-    x = jnp.asarray(x, dtype=jnp.result_type(float))
-    reactants = jnp.asarray(reactants, dtype=jnp.result_type(float))
+    dtype = jnp.result_type(x, float)
+    x = jnp.asarray(x, dtype=dtype)
+    reactants = jnp.asarray(reactants, dtype=dtype)
 
     order = jnp.sum(reactants)
     k_corrected = rate_constant * jnp.power(volume, 1 - order)
@@ -239,11 +267,11 @@ def mass_action_propensity_low_order2(
 
 
 def mass_action_ode_rate(
-    rate_constant: float | jnp.floating,
-    x: jnp.ndarray,
-    reactants: jnp.ndarray,
-    volume: float | jnp.floating = 1.0,
-) -> jnp.ndarray:
+    rate_constant: float | jax.Array,
+    x: jax.Array,
+    reactants: jax.Array,
+    volume: float | jax.Array = 1.0,
+) -> jax.Array:
     """Compute the mass action deterministic rate.
 
     Args:
@@ -257,24 +285,50 @@ def mass_action_ode_rate(
     # The rate law is k * product(concentrations^reactants)
     # This gives rate in concentration/time. We multiply by volume
     # to get rate in molecules/time, consistent with the S-matrix.
-    rate_in_conc_units = rate_constant * jnp.prod(concentrations**reactants)
+    rate_in_conc_units = rate_constant * jnp.prod(
+        _safe_conc_pow(concentrations, reactants)
+    )
     return rate_in_conc_units * volume
 
 
+def _mass_action_ode_rate_low_order2_unchecked(
+    rate_constant: float | jax.Array,
+    x: jax.Array,
+    reactants: jax.Array,
+    volume: float | jax.Array = 1.0,
+) -> jax.Array:
+    """Unchecked fast deterministic mass-action rate for statically verified {0, 1, 2} coeffs."""
+    dtype = jnp.result_type(x, float)
+    x = jnp.asarray(x, dtype=dtype)
+    reactants = jnp.asarray(reactants, dtype=dtype)
+    concentrations = x / volume
+    terms = jnp.where(
+        reactants == 0.0,
+        1.0,
+        jnp.where(
+            reactants == 1.0,
+            concentrations,
+            concentrations * concentrations,
+        ),
+    )
+    return rate_constant * jnp.prod(terms) * volume
+
+
 def mass_action_ode_rate_low_order2(
-    rate_constant: float | jnp.floating,
-    x: jnp.ndarray,
-    reactants: jnp.ndarray,
-    volume: float | jnp.floating = 1.0,
-) -> jnp.ndarray:
+    rate_constant: float | jax.Array,
+    x: jax.Array,
+    reactants: jax.Array,
+    volume: float | jax.Array = 1.0,
+) -> jax.Array:
     """Compute deterministic mass action rate optimized for stoichiometries <= 2.
 
     This kernel is intended for networks where all reactant stoichiometric
     coefficients are integers in {0, 1, 2}. It uses closed-form powers and
     falls back to generic exponentiation for unexpected coefficients.
     """
-    x = jnp.asarray(x, dtype=jnp.result_type(float))
-    reactants = jnp.asarray(reactants, dtype=jnp.result_type(float))
+    dtype = jnp.result_type(x, float)
+    x = jnp.asarray(x, dtype=dtype)
+    reactants = jnp.asarray(reactants, dtype=dtype)
     concentrations = x / volume
 
     is_low_order = jnp.all(
@@ -296,6 +350,8 @@ def mass_action_ode_rate_low_order2(
         return rate_constant * jnp.prod(terms) * volume
 
     def _fallback_terms():
-        return rate_constant * jnp.prod(concentrations**reactants) * volume
+        return (
+            rate_constant * jnp.prod(_safe_conc_pow(concentrations, reactants)) * volume
+        )
 
     return jax.lax.cond(is_low_order, _fast_terms, _fallback_terms)

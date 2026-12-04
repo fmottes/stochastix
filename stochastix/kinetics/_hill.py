@@ -9,7 +9,7 @@ import equinox as eqx
 import jax.numpy as jnp
 from jax import nn
 
-from ._base import AbstractKinetics
+from ._base import AbstractKinetics, _identity
 
 
 class HillActivator(AbstractKinetics):
@@ -110,13 +110,13 @@ class HillActivator(AbstractKinetics):
 
         self.regulator = regulator
         self.v = v
-        self.transform_v = (lambda val: val) if transform_v is None else transform_v
+        self.transform_v = _identity if transform_v is None else transform_v
         self.v0 = v0
-        self.transform_v0 = (lambda val: val) if transform_v0 is None else transform_v0
+        self.transform_v0 = _identity if transform_v0 is None else transform_v0
         self.K = K
-        self.transform_K = (lambda val: val) if transform_K is None else transform_K
+        self.transform_K = _identity if transform_K is None else transform_K
         self.n = n
-        self.transform_n = (lambda val: val) if transform_n is None else transform_n
+        self.transform_n = _identity if transform_n is None else transform_n
         self._requires_species = (regulator,)
         self.regulator_idx = _regulator_idx
 
@@ -303,13 +303,13 @@ class HillRepressor(AbstractKinetics):
 
         self.regulator = regulator
         self.v = v
-        self.transform_v = (lambda val: val) if transform_v is None else transform_v
+        self.transform_v = _identity if transform_v is None else transform_v
         self.v0 = v0
-        self.transform_v0 = (lambda val: val) if transform_v0 is None else transform_v0
+        self.transform_v0 = _identity if transform_v0 is None else transform_v0
         self.K = K
-        self.transform_K = (lambda val: val) if transform_K is None else transform_K
+        self.transform_K = _identity if transform_K is None else transform_K
         self.n = n
-        self.transform_n = (lambda val: val) if transform_n is None else transform_n
+        self.transform_n = _identity if transform_n is None else transform_n
         self._requires_species = (regulator,)
         self.regulator_idx = _regulator_idx
 
@@ -487,13 +487,13 @@ class HillSingleRegulator(AbstractKinetics):
                 )
         self.regulator = regulator
         self.v = v
-        self.transform_v = (lambda val: val) if transform_v is None else transform_v
+        self.transform_v = _identity if transform_v is None else transform_v
         self.v0 = v0
-        self.transform_v0 = (lambda val: val) if transform_v0 is None else transform_v0
+        self.transform_v0 = _identity if transform_v0 is None else transform_v0
         self.K = K
-        self.transform_K = (lambda val: val) if transform_K is None else transform_K
+        self.transform_K = _identity if transform_K is None else transform_K
         self.n = n
-        self.transform_n = (lambda val: val) if transform_n is None else transform_n
+        self.transform_n = _identity if transform_n is None else transform_n
         self._requires_species = (regulator,)
         self.regulator_idx = _regulator_idx
 

@@ -7,7 +7,7 @@ from collections.abc import Callable
 import equinox as eqx
 import jax.numpy as jnp
 
-from ._base import AbstractKinetics
+from ._base import AbstractKinetics, _identity
 
 
 class MichaelisMenten(AbstractKinetics):
@@ -63,13 +63,9 @@ class MichaelisMenten(AbstractKinetics):
         """
         self.enzyme = enzyme
         self.k_cat = k_cat
-        self.transform_k_cat = (
-            (lambda val: val) if transform_k_cat is None else transform_k_cat
-        )
+        self.transform_k_cat = _identity if transform_k_cat is None else transform_k_cat
         self.k_m = k_m
-        self.transform_k_m = (
-            (lambda val: val) if transform_k_m is None else transform_k_m
-        )
+        self.transform_k_m = _identity if transform_k_m is None else transform_k_m
 
         if isinstance(enzyme, str):
             self._requires_species = (enzyme,)

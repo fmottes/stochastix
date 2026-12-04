@@ -8,20 +8,87 @@ from typing import TYPE_CHECKING, Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from diffrax import ControlTerm, MultiTerm, ODETerm, VirtualBrownianTree
 
 from .._state_utils import pytree_to_state, state_to_pytree
 from ..kinetics._massaction import (
     MassAction,
+    _mass_action_ode_rate_low_order2_unchecked,
+    _mass_action_propensity_low_order2_unchecked,
     mass_action_ode_rate,
-    mass_action_ode_rate_low_order2,
     mass_action_propensity,
-    mass_action_propensity_low_order2,
 )
 from ._reaction import Reaction
 
 if TYPE_CHECKING:
-    from .._stochsimsolve import SimulationResults
+    from .._simulation_results import SimulationResults
+
+
+class _StaticArray:
+    """Hashable, read-only NumPy-backed array for static Equinox fields.
+
+    Avoids exposing `O(n_species * n_reactions)` Python float leaves in PyTree
+    traversals while keeping `jnp.asarray(...)` an O(1) buffer wrap.
+    """
+
+    __slots__ = ('_array', '_hash', '_key')
+
+    def __init__(self, data: Any, dtype: Any = None):
+        arr = np.array(data, dtype=dtype, copy=True)
+        arr.setflags(write=False)
+        self._array = arr
+        self._key = (arr.shape, arr.dtype.str, arr.tobytes())
+        self._hash = hash(self._key)
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return self._array.shape
+
+    @property
+    def dtype(self) -> np.dtype:
+        return self._array.dtype
+
+    @property
+    def ndim(self) -> int:
+        return self._array.ndim
+
+    def __array__(self, dtype: Any = None, copy: bool | None = None) -> np.ndarray:
+        if copy is False:
+            if dtype is not None and self._array.dtype != np.dtype(dtype):
+                raise ValueError('Cannot avoid copy when changing dtype.')
+            return self._array
+        return np.asarray(self._array, dtype=dtype)
+
+    def __getitem__(self, idx: Any) -> Any:
+        return self._array[idx]
+
+    def __len__(self) -> int:
+        return len(self._array)
+
+    def __iter__(self):
+        return iter(self._array)
+
+    def __hash__(self) -> int:
+        return self._hash
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _StaticArray):
+            return self._key == other._key
+        if isinstance(other, (np.ndarray, list, tuple)):
+            return bool(np.array_equal(self._array, np.asarray(other)))
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        return repr(self._array)
+
+
+def _format_stoich_coeff(value: float) -> str:
+    """Format a positive stoichiometric coefficient cleanly for display."""
+    val = float(value)
+    if val.is_integer():
+        return str(int(val))
+    return f'{val:g}'
 
 
 class ReactionNetwork(eqx.Module):
@@ -72,18 +139,23 @@ class ReactionNetwork(eqx.Module):
 
     reactions: tuple[Reaction, ...]
     species: tuple[str, ...] = eqx.field(static=True)
-    volume: float
-    stoichiometry_matrix: list[list[int | float]]  # species x reactions
-    reactant_matrix: list[list[int | float]]  # species x reactions
-    product_matrix: list[list[int | float]]  # species x reactions
+    volume: float | jax.Array
+    stoichiometry_matrix: _StaticArray = eqx.field(static=True)  # species x reactions
+    reactant_matrix: _StaticArray = eqx.field(static=True)  # species x reactions
+    product_matrix: _StaticArray = eqx.field(static=True)  # species x reactions
     n_reactions: int = eqx.field(static=True)
     n_species: int = eqx.field(static=True)
     _species_map: dict = eqx.field(static=True)
     _named_reactions: dict = eqx.field(static=True)
     _all_mass_action: bool = eqx.field(static=True)
     _massaction_fast_low_order2: bool = eqx.field(static=True)
+    _massaction_elementary_order2: bool = eqx.field(static=True)
+    _ma_r1_idx: _StaticArray | None = eqx.field(static=True)
+    _ma_r2_idx: _StaticArray | None = eqx.field(static=True)
+    _ma_kind: _StaticArray | None = eqx.field(static=True)
+    _ma_order: _StaticArray | None = eqx.field(static=True)
 
-    def __init__(self, reactions: Iterable[Reaction], volume: float = 1.0):
+    def __init__(self, reactions: Iterable[Reaction], volume: float | jax.Array = 1.0):
         """Initializes the ReactionNetwork.
 
         Args:
@@ -108,22 +180,30 @@ class ReactionNetwork(eqx.Module):
         self.n_species = len(self.species)
         self.n_reactions = len(reactions)
 
-        self._all_mass_action = all(
+        self._all_mass_action = self.n_reactions > 0 and all(
             isinstance(r.kinetics, MassAction) for r in reactions
         )
         all_integer_reactant_coeffs = True
         max_reactant_coeff = 0.0
+        max_total_order = 0.0
         for r in reactions:
+            rxn_order = 0.0
             for _, coeff in r.reactants_and_coeffs:
-                max_reactant_coeff = max(max_reactant_coeff, float(coeff))
-                rounded_coeff = round(float(coeff))
-                if abs(float(coeff) - rounded_coeff) > 1e-12:
+                c = float(coeff)
+                rxn_order += c
+                max_reactant_coeff = max(max_reactant_coeff, c)
+                rounded_coeff = round(c)
+                if abs(c - rounded_coeff) > 1e-12:
                     all_integer_reactant_coeffs = False
+            max_total_order = max(max_total_order, rxn_order)
 
         self._massaction_fast_low_order2 = (
             self._all_mass_action
             and all_integer_reactant_coeffs
             and max_reactant_coeff <= 2.0
+        )
+        self._massaction_elementary_order2 = (
+            self._massaction_fast_low_order2 and max_total_order <= 2.0
         )
 
         # "Prepare" reactions by equipping kinetics with species indices
@@ -141,30 +221,58 @@ class ReactionNetwork(eqx.Module):
         self.reactions = tuple(prepared_reactions)
 
         # 2. Build global structural matrices directly in (species x reactions) convention.
-        reactant_matrix = [
-            [0.0 for _ in range(self.n_reactions)] for _ in range(self.n_species)
-        ]
-        product_matrix = [
-            [0.0 for _ in range(self.n_reactions)] for _ in range(self.n_species)
-        ]
+        reactant_arr = np.zeros((self.n_species, self.n_reactions), dtype=np.float64)
+        product_arr = np.zeros((self.n_species, self.n_reactions), dtype=np.float64)
 
         for i, r in enumerate(self.reactions):
             for species, coeff in r.reactants_and_coeffs:
                 species_idx = self._species_map[species]
-                reactant_matrix[species_idx][i] = float(coeff)
+                reactant_arr[species_idx, i] = float(coeff)
             for species, coeff in r.products_and_coeffs:
                 species_idx = self._species_map[species]
-                product_matrix[species_idx][i] = float(coeff)
+                product_arr[species_idx, i] = float(coeff)
 
-        self.reactant_matrix = reactant_matrix
-        self.product_matrix = product_matrix
-        self.stoichiometry_matrix = [
-            [
-                product_matrix[s_idx][r_idx] - reactant_matrix[s_idx][r_idx]
-                for r_idx in range(self.n_reactions)
-            ]
-            for s_idx in range(self.n_species)
-        ]
+        self.reactant_matrix = _StaticArray(reactant_arr)
+        self.product_matrix = _StaticArray(product_arr)
+        self.stoichiometry_matrix = _StaticArray(product_arr - reactant_arr)
+
+        if self._massaction_elementary_order2 and self.n_species > 0:
+            # Sparse O(n_reactions) index tables for elementary reactions:
+            # kind 0: 0 -> ..., kind 1: A -> ..., kind 2: 2A -> ..., kind 3: A + B -> ...
+            r1_idx = np.zeros(self.n_reactions, dtype=np.int32)
+            r2_idx = np.zeros(self.n_reactions, dtype=np.int32)
+            kind = np.zeros(self.n_reactions, dtype=np.int32)
+            order = np.zeros(self.n_reactions, dtype=np.float64)
+            for i, r in enumerate(self.reactions):
+                rc = r.reactants_and_coeffs
+                if len(rc) == 0:
+                    kind[i] = 0
+                    order[i] = 0.0
+                elif len(rc) == 1:
+                    sp, coeff = rc[0]
+                    r1_idx[i] = self._species_map[sp]
+                    if round(float(coeff)) == 1:
+                        kind[i] = 1
+                        order[i] = 1.0
+                    else:
+                        kind[i] = 2
+                        order[i] = 2.0
+                else:
+                    (sp1, _), (sp2, _) = rc
+                    r1_idx[i] = self._species_map[sp1]
+                    r2_idx[i] = self._species_map[sp2]
+                    kind[i] = 3
+                    order[i] = 2.0
+            self._ma_r1_idx = _StaticArray(r1_idx)
+            self._ma_r2_idx = _StaticArray(r2_idx)
+            self._ma_kind = _StaticArray(kind)
+            self._ma_order = _StaticArray(order)
+        else:
+            self._massaction_elementary_order2 = False
+            self._ma_r1_idx = None
+            self._ma_r2_idx = None
+            self._ma_kind = None
+            self._ma_order = None
 
         # Create a lightweight dictionary of named substeps with indices
         self._named_reactions = {}
@@ -179,14 +287,64 @@ class ReactionNetwork(eqx.Module):
                 name = f'{name}_{j}'
             self._named_reactions[name] = i
 
-    # --- Stochastic probensities ---
+    # --- Stochastic propensities ---
+
+    def _elementary_mass_action_propensities(
+        self, rate_constants: jax.Array, x: jax.Array
+    ) -> jax.Array:
+        """Compute O(n_reactions) propensities for elementary (order <= 2) mass-action networks."""
+        dtype = jnp.result_type(x, rate_constants, float)
+        x_f = jnp.asarray(x, dtype=dtype)
+        r1_idx = jnp.asarray(self._ma_r1_idx)
+        r2_idx = jnp.asarray(self._ma_r2_idx)
+        kind = jnp.asarray(self._ma_kind)
+        order = jnp.asarray(self._ma_order, dtype=dtype)
+
+        x1 = x_f[r1_idx]
+        x2 = x_f[r2_idx]
+        c1 = jnp.where(x1 >= 1.0, x1, 0.0)
+        c2 = jnp.where(x2 >= 1.0, x2, 0.0)
+        h2 = jnp.where(x1 >= 2.0, 0.5 * x1 * (x1 - 1.0), 0.0)
+        comb = jnp.where(
+            kind == 0,
+            1.0,
+            jnp.where(kind == 1, c1, jnp.where(kind == 2, h2, c1 * c2)),
+        )
+        if not eqx.is_array(self.volume) and self.volume == 1.0:
+            k_corr = rate_constants
+        else:
+            k_corr = rate_constants * jnp.power(
+                jnp.asarray(self.volume, dtype=dtype), 1.0 - order
+            )
+        return k_corr * comb
+
+    def _elementary_mass_action_ode_rates(
+        self, rate_constants: jax.Array, x: jax.Array
+    ) -> jax.Array:
+        """Compute O(n_reactions) ODE rates for elementary (order <= 2) mass-action networks."""
+        dtype = jnp.result_type(x, rate_constants, float)
+        x_f = jnp.asarray(x, dtype=dtype)
+        vol = jnp.asarray(self.volume, dtype=dtype)
+        c = x_f / vol
+        r1_idx = jnp.asarray(self._ma_r1_idx)
+        r2_idx = jnp.asarray(self._ma_r2_idx)
+        kind = jnp.asarray(self._ma_kind)
+
+        c1 = c[r1_idx]
+        c2 = c[r2_idx]
+        comb = jnp.where(
+            kind == 0,
+            1.0,
+            jnp.where(kind == 1, c1, jnp.where(kind == 2, c1 * c1, c1 * c2)),
+        )
+        return rate_constants * comb * vol
 
     def propensity_fn(
         self,
-        x: jnp.ndarray,
-        t: float | None = None,
-        reaction_mask: jnp.ndarray | None = None,
-    ) -> jnp.ndarray:
+        x: jax.Array,
+        t: float | jax.Array | None = None,
+        reaction_mask: jax.Array | None = None,
+    ) -> jax.Array:
         """Computes the propensity vector for the network.
 
         This function calculates the propensity `a(x, t)` for each reaction. It is
@@ -203,8 +361,8 @@ class ReactionNetwork(eqx.Module):
         Returns:
             Propensities for each reaction. Propensities for masked-out reactions will be zero.
         """
-        reactant_matrix = jnp.asarray(self.reactant_matrix)
-        propensities = jnp.zeros(self.n_reactions)
+        if self.n_reactions == 0:
+            return jnp.zeros((0,), dtype=jnp.result_type(x, float))
 
         # This Python-level `if` allows JAX to compile a specialized, faster
         # version of the function for the common case where `mask` is None,
@@ -216,69 +374,89 @@ class ReactionNetwork(eqx.Module):
                 rate_constants = jnp.array(
                     [r.kinetics.transform(r.kinetics.k) for r in self.reactions]
                 )
-                if self._massaction_fast_low_order2:
+                if self._massaction_elementary_order2:
+                    propensities = self._elementary_mass_action_propensities(
+                        rate_constants, x
+                    )
+                elif self._massaction_fast_low_order2:
+                    reactant_matrix = jnp.asarray(self.reactant_matrix)
                     propensities = eqx.filter_vmap(
-                        mass_action_propensity_low_order2, in_axes=(0, None, 1, None)
+                        _mass_action_propensity_low_order2_unchecked,
+                        in_axes=(0, None, 1, None),
                     )(rate_constants, x, reactant_matrix, self.volume)
                 else:
+                    reactant_matrix = jnp.asarray(self.reactant_matrix)
                     propensities = eqx.filter_vmap(
                         mass_action_propensity, in_axes=(0, None, 1, None)
                     )(rate_constants, x, reactant_matrix, self.volume)
             else:
                 # Path for heterogeneous reactions.
-                for i, reaction in enumerate(self.reactions):
-                    a = reaction.kinetics.propensity_fn(
-                        x, reactant_matrix[:, i], t, volume=self.volume
-                    )
-                    propensities = propensities.at[i].set(a)
+                reactant_matrix = jnp.asarray(self.reactant_matrix)
+                dtype = jnp.result_type(x, float)
+                propensities = jnp.stack(
+                    [
+                        jnp.asarray(
+                            reaction.kinetics.propensity_fn(
+                                x, reactant_matrix[:, i], t, volume=self.volume
+                            ),
+                            dtype=dtype,
+                        )
+                        for i, reaction in enumerate(self.reactions)
+                    ]
+                )
         else:
             reaction_mask = reaction_mask.astype(bool)
             # Path for the case where a mask is provided (e.g. next reaction method).
             if self._all_mass_action:
-                # Vectorized approach with an inner lax.cond to handle the mask.
-                # This is JIT-compatible and avoids a Python loop.
-                propensity_kernel = (
-                    mass_action_propensity_low_order2
-                    if self._massaction_fast_low_order2
-                    else mass_action_propensity
-                )
-
-                def _propensity_fn_masked(k, reactants, masked):
-                    return jax.lax.cond(
-                        masked,
-                        lambda: propensity_kernel(k, x, reactants, self.volume),
-                        lambda: 0.0,
-                    )
-
                 rate_constants = jnp.array(
                     [r.kinetics.transform(r.kinetics.k) for r in self.reactions]
                 )
-                propensities = eqx.filter_vmap(
-                    _propensity_fn_masked, in_axes=(0, 1, 0)
-                )(rate_constants, reactant_matrix, reaction_mask)
+                if self._massaction_elementary_order2:
+                    propensities = jnp.where(
+                        reaction_mask,
+                        self._elementary_mass_action_propensities(rate_constants, x),
+                        0.0,
+                    )
+                else:
+                    reactant_matrix = jnp.asarray(self.reactant_matrix)
+                    propensity_kernel = (
+                        _mass_action_propensity_low_order2_unchecked
+                        if self._massaction_fast_low_order2
+                        else mass_action_propensity
+                    )
+                    propensities = jnp.where(
+                        reaction_mask,
+                        eqx.filter_vmap(propensity_kernel, in_axes=(0, None, 1, None))(
+                            rate_constants, x, reactant_matrix, self.volume
+                        ),
+                        0.0,
+                    )
             else:
                 # Path for heterogeneous reactions with masking.
-                for i, reaction in enumerate(self.reactions):
-                    # Use lax.cond for JIT-compatible conditional execution.
-                    propensities = propensities.at[i].set(
+                reactant_matrix = jnp.asarray(self.reactant_matrix)
+                dtype = jnp.result_type(x, float)
+                zero = jnp.asarray(0.0, dtype=dtype)
+                propensities = jnp.stack(
+                    [
                         jax.lax.cond(
                             reaction_mask[i],
-                            lambda reaction=reaction, i=i: (
+                            lambda reaction=reaction, i=i: jnp.asarray(
                                 reaction.kinetics.propensity_fn(
                                     x, reactant_matrix[:, i], t, volume=self.volume
-                                )
+                                ),
+                                dtype=dtype,
                             ),
-                            lambda: 0.0,
+                            lambda: zero,
                         )
-                    )
+                        for i, reaction in enumerate(self.reactions)
+                    ]
+                )
 
         return propensities
 
     # --- Mean field formulation (ODE) ---
 
-    def vector_field(
-        self, t: jnp.floating, x: jnp.ndarray, args: Any = None
-    ) -> jnp.ndarray:
+    def vector_field(self, t: float | jax.Array, x: Any, args: Any = None) -> Any:
         """The vector field for deterministic ODE integration.
 
         This method computes the right-hand side of the ODE system, `dx/dt = f(t, x)`,
@@ -287,46 +465,63 @@ class ReactionNetwork(eqx.Module):
 
         Args:
             t: The current time.
-            x: The current state vector (species counts).
+            x: The current state vector (species counts) or state PyTree.
             args: Additional arguments (not used).
 
         Returns:
-            The time derivative of the state, `dx/dt`, in molecules/time (counts/time).
+            The time derivative of the state, `dx/dt`, in molecules/time (counts/time),
+            matching the input PyTree structure.
         """
-        reactant_matrix = jnp.asarray(self.reactant_matrix)
+        x_template = x
+        x_flat = pytree_to_state(x, self.species)
+
+        if self.n_reactions == 0:
+            dxdt = jnp.zeros_like(x_flat)
+            return state_to_pytree(x_template, self.species, dxdt)
+
         stoichiometry_matrix = jnp.asarray(self.stoichiometry_matrix)
 
-        x = pytree_to_state(x, self.species)
-
-        # numerical stability
-        x = x + jnp.finfo(jnp.result_type(float)).tiny
+        # numerical stability for custom non-mass-action kinetics
+        x_safe = x_flat + jnp.finfo(jnp.result_type(x_flat, float)).tiny
 
         if self._all_mass_action:
             # Vectorized computation for all mass-action reactions.
             rate_constants = jnp.array(
                 [r.kinetics.transform(r.kinetics.k) for r in self.reactions]
             )
-            if self._massaction_fast_low_order2:
+            if self._massaction_elementary_order2:
+                rates = self._elementary_mass_action_ode_rates(rate_constants, x_safe)
+            elif self._massaction_fast_low_order2:
+                reactant_matrix = jnp.asarray(self.reactant_matrix)
                 rates = eqx.filter_vmap(
-                    mass_action_ode_rate_low_order2, in_axes=(0, None, 1, None)
-                )(rate_constants, x, reactant_matrix, self.volume)
+                    _mass_action_ode_rate_low_order2_unchecked,
+                    in_axes=(0, None, 1, None),
+                )(rate_constants, x_safe, reactant_matrix, self.volume)
             else:
+                reactant_matrix = jnp.asarray(self.reactant_matrix)
                 rates = eqx.filter_vmap(
                     mass_action_ode_rate, in_axes=(0, None, 1, None)
-                )(rate_constants, x, reactant_matrix, self.volume)
+                )(rate_constants, x_safe, reactant_matrix, self.volume)
         else:
             # This loop is JAX-jittable for heterogeneous reactions.
-            rates = jnp.zeros(len(self.reactions))
-            for i, reaction in enumerate(self.reactions):
-                rate = reaction.kinetics.ode_rate_fn(
-                    x, reactant_matrix[:, i], t, volume=self.volume
-                )
-                rates = rates.at[i].set(rate)
+            reactant_matrix = jnp.asarray(self.reactant_matrix)
+            dtype = jnp.result_type(x_safe, float)
+            rates = jnp.stack(
+                [
+                    jnp.asarray(
+                        reaction.kinetics.ode_rate_fn(
+                            x_safe, reactant_matrix[:, i], t, volume=self.volume
+                        ),
+                        dtype=dtype,
+                    )
+                    for i, reaction in enumerate(self.reactions)
+                ]
+            )
 
         dxdt = stoichiometry_matrix @ rates
 
-        # convert back to pytree
-        return state_to_pytree(x, self.species, dxdt)
+        # convert back to pytree matching the original input template
+        return state_to_pytree(x_template, self.species, dxdt)
 
     def ode_rhs(self, t: jnp.floating, x: jnp.ndarray, args: Any = None) -> jnp.ndarray:
         """The right-hand side of the ODE system. Alias for `vector_field`."""
@@ -394,7 +589,10 @@ class ReactionNetwork(eqx.Module):
 
         # Noise coupling matrix: S * diag(sqrt(propensities))
         # Shape: (n_species, n_reactions)
-        sqrt_propensities = jnp.sqrt(jnp.maximum(propensities, 0.0))
+        # Guard sqrt away from 0 to keep reverse-mode gradients finite when a == 0.
+        positive = propensities > 0
+        safe_propensities = jnp.where(positive, propensities, 1.0)
+        sqrt_propensities = jnp.where(positive, jnp.sqrt(safe_propensities), 0.0)
         diffusion_matrix = stoichiometry_matrix * sqrt_propensities[None, :]
 
         return diffusion_matrix
@@ -435,10 +633,13 @@ class ReactionNetwork(eqx.Module):
         Returns:
             The diffusion coefficient matrix of shape `(n_species, n_species)`.
         """
-        noise_coupling = self.noise_coupling(t, x, args)
+        stoichiometry_matrix = jnp.asarray(self.stoichiometry_matrix)
+        propensities = jnp.maximum(self.propensity_fn(x, t), 0.0)
 
-        # Diffusion coefficient matrix: S * diag(a(X_t, t)) * S^T = g(t, X_t) * g(t, X_t)^T
-        diffusion_matrix = noise_coupling @ noise_coupling.T
+        # Diffusion coefficient matrix: S * diag(a(X_t, t)) * S^T
+        diffusion_matrix = (
+            stoichiometry_matrix * propensities[None, :]
+        ) @ stoichiometry_matrix.T
 
         return diffusion_matrix
 
@@ -677,18 +878,18 @@ class ReactionNetwork(eqx.Module):
         for i, reaction in enumerate(self.reactions):
             reactants = ' + '.join(
                 (
-                    f'{int(value)} {self.species[j]}'
-                    if value > 1
-                    else f'{self.species[j]}'
+                    f'{self.species[j]}'
+                    if value == 1
+                    else f'{_format_stoich_coeff(value)} {self.species[j]}'
                 )
                 for j, value in enumerate(reactant_matrix[:, i])
                 if value > 0
             )
             products = ' + '.join(
                 (
-                    f'{int(value)} {self.species[j]}'
-                    if value > 1
-                    else f'{self.species[j]}'
+                    f'{self.species[j]}'
+                    if value == 1
+                    else f'{_format_stoich_coeff(value)} {self.species[j]}'
                 )
                 for j, value in enumerate(product_matrix[:, i])
                 if value > 0
@@ -745,7 +946,9 @@ class ReactionNetwork(eqx.Module):
                         parts.append(species_name_latex)
                     else:
                         # Use \, for a small space between coefficient and species
-                        parts.append(f'{int(value)}\\,{species_name_latex}')
+                        parts.append(
+                            f'{_format_stoich_coeff(value)}\\,{species_name_latex}'
+                        )
             side_str = ' + '.join(parts)
             return side_str if side_str else r'\emptyset'
 

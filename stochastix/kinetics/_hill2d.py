@@ -10,7 +10,7 @@ import jax.numpy as jnp
 from jax import nn
 from jax.scipy.special import logsumexp
 
-from ._base import AbstractKinetics
+from ._base import AbstractKinetics, _identity
 
 
 def _check_params(v, transform_v, v0, transform_v0, K, transform_K, n, transform_n):
@@ -263,17 +263,17 @@ class HillAA(AbstractKinetics):
         )
 
         self.v = v
-        self.transform_v = (lambda val: val) if transform_v is None else transform_v
+        self.transform_v = _identity if transform_v is None else transform_v
         self.v0 = v0
-        self.transform_v0 = (lambda val: val) if transform_v0 is None else transform_v0
+        self.transform_v0 = _identity if transform_v0 is None else transform_v0
         self.K1 = K1
-        self.transform_K1 = (lambda val: val) if transform_K1 is None else transform_K1
+        self.transform_K1 = _identity if transform_K1 is None else transform_K1
         self.K2 = K2
-        self.transform_K2 = (lambda val: val) if transform_K2 is None else transform_K2
+        self.transform_K2 = _identity if transform_K2 is None else transform_K2
         self.n1 = n1
-        self.transform_n1 = (lambda val: val) if transform_n1 is None else transform_n1
+        self.transform_n1 = _identity if transform_n1 is None else transform_n1
         self.n2 = n2
-        self.transform_n2 = (lambda val: val) if transform_n2 is None else transform_n2
+        self.transform_n2 = _identity if transform_n2 is None else transform_n2
 
         self._requires_species = (activator1, activator2)
         self.activator1_idx = _activator1_idx
@@ -474,17 +474,17 @@ class HillRR(AbstractKinetics):
         )
 
         self.v = v
-        self.transform_v = (lambda val: val) if transform_v is None else transform_v
+        self.transform_v = _identity if transform_v is None else transform_v
         self.v0 = v0
-        self.transform_v0 = (lambda val: val) if transform_v0 is None else transform_v0
+        self.transform_v0 = _identity if transform_v0 is None else transform_v0
         self.K1 = K1
-        self.transform_K1 = (lambda val: val) if transform_K1 is None else transform_K1
+        self.transform_K1 = _identity if transform_K1 is None else transform_K1
         self.K2 = K2
-        self.transform_K2 = (lambda val: val) if transform_K2 is None else transform_K2
+        self.transform_K2 = _identity if transform_K2 is None else transform_K2
         self.n1 = n1
-        self.transform_n1 = (lambda val: val) if transform_n1 is None else transform_n1
+        self.transform_n1 = _identity if transform_n1 is None else transform_n1
         self.n2 = n2
-        self.transform_n2 = (lambda val: val) if transform_n2 is None else transform_n2
+        self.transform_n2 = _identity if transform_n2 is None else transform_n2
 
         self._requires_species = (repressor1, repressor2)
         self.repressor1_idx = _repressor1_idx
@@ -680,17 +680,17 @@ class HillAR(AbstractKinetics):
         )
 
         self.v = v
-        self.transform_v = (lambda val: val) if transform_v is None else transform_v
+        self.transform_v = _identity if transform_v is None else transform_v
         self.v0 = v0
-        self.transform_v0 = (lambda val: val) if transform_v0 is None else transform_v0
+        self.transform_v0 = _identity if transform_v0 is None else transform_v0
         self.Ka = Ka
-        self.transform_Ka = (lambda val: val) if transform_Ka is None else transform_Ka
+        self.transform_Ka = _identity if transform_Ka is None else transform_Ka
         self.Kr = Kr
-        self.transform_Kr = (lambda val: val) if transform_Kr is None else transform_Kr
+        self.transform_Kr = _identity if transform_Kr is None else transform_Kr
         self.na = na
-        self.transform_na = (lambda val: val) if transform_na is None else transform_na
+        self.transform_na = _identity if transform_na is None else transform_na
         self.nr = nr
-        self.transform_nr = (lambda val: val) if transform_nr is None else transform_nr
+        self.transform_nr = _identity if transform_nr is None else transform_nr
 
         self._requires_species = (activator, repressor)
         self.activator_idx = _activator_idx

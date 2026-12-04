@@ -32,11 +32,27 @@ def _parse_reaction_string(reaction_string: str) -> tuple[dict, dict]:
             'Bidirectional reactions (with <->) are not currently supported. Use separate forward and reverse reactions.'
         )
 
-    # Split into reactants and products
-    if '->' in reaction_string:
-        reactants_str, products_str = reaction_string.split('->')
-    elif '<-' in reaction_string:
-        products_str, reactants_str = reaction_string.split('<-')
+    # Split into reactants and products (must have exactly one arrow)
+    has_fwd = '->' in reaction_string
+    has_rev = '<-' in reaction_string
+    if has_fwd and has_rev:
+        raise ValueError(
+            f"Invalid reaction string: '{reaction_string}'. Must contain only one of '->' or '<-'."
+        )
+    if has_fwd:
+        parts = reaction_string.split('->')
+        if len(parts) != 2:
+            raise ValueError(
+                f"Invalid reaction string: '{reaction_string}'. Must contain exactly one '->' separator."
+            )
+        reactants_str, products_str = parts
+    elif has_rev:
+        parts = reaction_string.split('<-')
+        if len(parts) != 2:
+            raise ValueError(
+                f"Invalid reaction string: '{reaction_string}'. Must contain exactly one '<-' separator."
+            )
+        products_str, reactants_str = parts
     else:
         raise ValueError(
             f"Invalid reaction string: '{reaction_string}'. Must contain '->' or '<-' separator."
@@ -48,17 +64,17 @@ def _parse_reaction_string(reaction_string: str) -> tuple[dict, dict]:
             return species_dict
         for term in side_str.split('+'):
             term = term.strip()
-            # Match coefficient and species name
-            match = re.match(r'(\d*\.?\d*)\s*([A-Za-z_][A-Za-z0-9_]*)', term)
-            if match and match.group(2):  # ensure species name is not empty
+            if not term:
+                continue
+            # Match optional coefficient and species name across the entire term
+            match = re.fullmatch(
+                r'(?:(\d+(?:\.\d+)?|\.\d+)\s*)?([A-Za-z_][A-Za-z0-9_]*)', term
+            )
+            if match:
                 coeff_str, species = match.groups()
                 coeff = float(coeff_str) if coeff_str else 1.0
                 species_dict[species] += coeff
-            elif re.match(
-                r'^[A-Za-z_][A-Za-z0-9_]*$', term
-            ):  # Handle species with no coefficient
-                species_dict[term] += 1.0
-            elif term:
+            else:
                 raise ValueError(f"Cannot parse term '{term}' in reaction string.")
         return dict(species_dict)
 

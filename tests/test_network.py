@@ -229,3 +229,143 @@ def test_network_mass_action_low_order2_fast_path_disabled_for_non_integer():
     """Test low-order fast path is disabled when any reactant coeff is non-integer."""
     network = ReactionNetwork([Reaction('1.5A -> B', MassAction(k=0.1))])
     assert not network._massaction_fast_low_order2
+
+
+def test_network_mass_action_fast_paths_have_no_lgamma_and_match_generic():
+    """Verify neither elementary nor dense low-order-2 paths trace lgamma."""
+    # Higher total order (2A + B -> C) triggers dense low-order-2; others trigger elementary O(R).
+    for rxns, x in [
+        (
+            [
+                Reaction('0 -> A', MassAction(k=jnp.array(1.0))),
+                Reaction('A -> 0', MassAction(k=jnp.array(0.2))),
+                Reaction('2A -> B', MassAction(k=jnp.array(0.05))),
+                Reaction('A + B -> C', MassAction(k=jnp.array(0.3))),
+            ],
+            jnp.array([5.0, 3.0, 2.0]),
+        ),
+        (
+            [
+                Reaction('2A + B -> C', MassAction(k=jnp.array(0.1))),
+                Reaction('C -> 2A + B', MassAction(k=jnp.array(0.2))),
+            ],
+            jnp.array([4.0, 3.0, 2.0]),
+        ),
+    ]:
+        net = ReactionNetwork(rxns, volume=2.5)
+        jaxpr_prop = str(jax.make_jaxpr(net.propensity_fn)(x, 0.0))
+        jaxpr_ode = str(jax.make_jaxpr(net.vector_field)(0.0, x))
+        assert 'lgamma' not in jaxpr_prop
+        assert 'lgamma' not in jaxpr_ode
+
+        reactant_matrix = jnp.asarray(net.reactant_matrix)
+        stoichiometry_matrix = jnp.asarray(net.stoichiometry_matrix)
+        ks = jnp.array([r.kinetics.transform(r.kinetics.k) for r in net.reactions])
+        expected_a = jax.vmap(mass_action_propensity, in_axes=(0, None, 1, None))(
+            ks, x, reactant_matrix, net.volume
+        )
+        assert jnp.allclose(net.propensity_fn(x, 0.0), expected_a, rtol=1e-6)
+
+        tiny = jnp.finfo(jnp.result_type(float)).tiny
+        expected_rates = jax.vmap(mass_action_ode_rate, in_axes=(0, None, 1, None))(
+            ks, x + tiny, reactant_matrix, net.volume
+        )
+        assert jnp.allclose(
+            net.vector_field(0.0, x), stoichiometry_matrix @ expected_rates, rtol=1e-6
+        )
+
+
+def test_network_static_matrices_keep_pytree_leaves_minimal():
+    """Verify structural matrices are static and do not bloat PyTree leaves."""
+    rxns = [
+        Reaction(f'S{i} -> S{(i + 1) % 20}', MassAction(k=jnp.array(0.1)))
+        for i in range(20)
+    ]
+    net = ReactionNetwork(rxns)
+    leaves = jax.tree_util.tree_leaves(net)
+    # 20 rate constants + 1 volume (not 3 * 20 * 20 = 1200 matrix floats)
+    assert len(leaves) == 21
+
+
+def test_kinetics_default_identity_transform_hits_jit_cache():
+    """Verify re-instantiating kinetics with transform=None does not bust JIT cache."""
+    import equinox as eqx
+
+    compiles = 0
+
+    @eqx.filter_jit
+    def eval_prop(net, x):
+        nonlocal compiles
+        compiles += 1
+        return net.propensity_fn(x, 0.0)
+
+    x = jnp.array([5.0, 0.0])
+    for v in (1.0, 2.0, 3.0):
+        net = ReactionNetwork([Reaction('A -> B', MassAction(k=jnp.array(v)))])
+        out = eval_prop(net, x)
+        assert jnp.allclose(out, jnp.array([5.0 * v]))
+    assert compiles == 1
+
+
+def test_vector_field_preserves_pytree_structure():
+    """Verify ReactionNetwork.vector_field returns matching PyTree structure."""
+    net = ReactionNetwork([Reaction('A -> B', MassAction(k=1.0))])
+    out = net.vector_field(0.0, {'A': jnp.array(10.0), 'B': jnp.array(2.0)})
+    assert isinstance(out, dict)
+    assert set(out.keys()) == {'A', 'B'}
+    assert jnp.allclose(out['A'], -10.0)
+    assert jnp.allclose(out['B'], 10.0)
+
+
+def test_noise_coupling_and_diffusion_coeff_gradients_finite_at_zero_propensity():
+    """Verify CLE noise coupling and Fokker-Planck diffusion have finite grads at a == 0."""
+    import equinox as eqx
+
+    net = ReactionNetwork(
+        [Reaction('A -> B', MassAction(k=jnp.array(0.0), transform=jnp.exp))]
+    )
+    x_zero = jnp.array([0.0, 0.0])
+    g_nc = eqx.filter_grad(lambda n: n.noise_coupling(0.0, x_zero).sum())(net)
+    g_dc = eqx.filter_grad(lambda n: n.diffusion_coeff_matrix(0.0, x_zero).sum())(net)
+    assert jnp.isfinite(g_nc.reactions[0].kinetics.k)
+    assert jnp.isfinite(g_dc.reactions[0].kinetics.k)
+
+
+def test_mass_action_ode_zero_grad_and_binom_negative_unrelated_species():
+    """Verify MassAction ODE has no NaN grad at 0**0 and _binom ignores unrelated negatives."""
+    val, grad = jax.value_and_grad(
+        lambda x: MassAction(1.0).ode_rate_fn(x, jnp.array([0.0, 1.0]))
+    )(jnp.array([0.0, 5.0]))
+    assert jnp.isclose(val, 5.0)
+    assert jnp.all(jnp.isfinite(grad))
+    assert jnp.allclose(grad, jnp.array([0.0, 1.0]))
+
+    # Negative count in an unrelated species (reactant coeff == 0) must not zero propensity
+    p = MassAction(2.0).propensity_fn(jnp.array([-1.0, 3.0]), jnp.array([0.0, 1.0]))
+    assert jnp.isclose(p, 6.0)
+
+
+def test_constant_int_k_with_reaction_mask_and_empty_network():
+    """Verify Constant(int) works with reaction_mask and empty network works cleanly."""
+    from stochastix.kinetics import Constant
+
+    net = ReactionNetwork([Reaction('0 -> A', Constant(2))])
+    out = net.propensity_fn(jnp.array([0.0]), 0.0, reaction_mask=jnp.array([True]))
+    assert jnp.allclose(out, jnp.array([2.0]))
+
+    empty = ReactionNetwork([])
+    assert empty.propensity_fn(jnp.zeros((0,)), 0.0).shape == (0,)
+    assert empty.vector_field(0.0, jnp.zeros((0,))).shape == (0,)
+
+
+def test_reaction_parser_rejects_malformed_terms_and_formats_fractional_stoich():
+    """Verify parser rejects trailing junk/multiple arrows and formatting keeps fractions."""
+    import pytest
+
+    for bad in ('A-B -> C', '2A foo -> B!', 'A -> B -> C', 'A <- B -> C', '.A -> B'):
+        with pytest.raises(ValueError):
+            Reaction(bad, MassAction(1.0))
+
+    net = ReactionNetwork([Reaction('0.5 A -> 1.5 B', MassAction(1.0))])
+    assert '0.5 A -> 1.5 B' in str(net)
+    assert '0.5\\,A \\rightarrow 1.5\\,B' in net.to_latex()

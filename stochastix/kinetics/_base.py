@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 import abc
+import typing
 
 import equinox as eqx
+
+
+def _identity(val: typing.Any) -> typing.Any:
+    """Module-level identity transform so static Equinox fields hash identically."""
+    return val
 
 
 class AbstractKinetics(eqx.Module):
