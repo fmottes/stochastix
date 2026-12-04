@@ -6,7 +6,7 @@ import abc
 import typing
 
 import equinox as eqx
-import jax.numpy as jnp
+import jax
 
 if typing.TYPE_CHECKING:
     from ..reaction import ReactionNetwork
@@ -27,11 +27,11 @@ class AbstractController(eqx.Module):
     def init(
         self,
         network: ReactionNetwork,
-        t: jnp.floating,
-        x: jnp.ndarray,
-        a: jnp.ndarray,
+        t: float | jax.Array,
+        x: jax.Array,
+        a: jax.Array,
         *,
-        key: jnp.ndarray,
+        key: jax.Array,
     ) -> typing.Any:
         """Initialize the controller's state.
 
@@ -53,10 +53,11 @@ class AbstractController(eqx.Module):
     @abc.abstractmethod
     def step(
         self,
-        t: jnp.floating,
+        t: float | jax.Array,
+        x: jax.Array,
         step_result: SimulationStep,
         controller_state: typing.Any,
-        key: jnp.ndarray,
+        key: jax.Array,
     ) -> tuple[SimulationStep, typing.Any]:
         """Perform a single control step.
 
@@ -65,8 +66,9 @@ class AbstractController(eqx.Module):
         if necessary.
 
         Args:
-            t: The current time of the simulation.
-            step_result: The result from the solver's step.
+            t: The current time of the simulation (before the proposed step).
+            x: The current state vector of the simulation (before the proposed step).
+            step_result: The proposed result from the solver's step.
             controller_state: The current state of the controller.
             key: A JAX random key for any stochastic operations.
 

@@ -82,10 +82,17 @@ def _do_step_logic(
             return solver.step(net, t_cur, x_cur, a_arg, s_state, key=k_solver)
 
         def _no_rxn(_a_arg):
+            # When a controller is active and t < T, propose dt=inf so scheduled
+            # controller events before T can fire; otherwise horizon clamping ends at T.
+            no_rxn_dt = (
+                jnp.asarray(jnp.inf, dtype=t.dtype)
+                if controller is not None
+                else zero_dt
+            )
             return (
                 SimulationStep(
                     x_new=x_cur,
-                    dt=zero_dt,
+                    dt=no_rxn_dt,
                     reaction_idx=reaction_null,
                     propensities=a_zeros,
                 ),
@@ -101,8 +108,11 @@ def _do_step_logic(
     )
 
     if controller is not None:
-        step_result, controller_state = controller.step(
-            t, step_result, controller_state, key_controller
+        step_result, controller_state = jax.lax.cond(
+            t < T,
+            lambda args: controller.step(*args),
+            lambda args: (args[2], args[3]),
+            (t, x, step_result, controller_state, key_controller),
         )
 
     new_t, new_x, new_step_result = _clamp_step_to_horizon(
@@ -409,6 +419,8 @@ def faststochsimsolve(
     #########################################################
     def _cond(carry):
         t, _x, a, _controller_state, _solver_state, step_count, _key_current = carry
+        if controller is not None:
+            return jnp.logical_and(t < T, step_count < max_steps)
         a0 = jnp.sum(a)
         return jnp.logical_and(jnp.logical_and(t < T, a0 > 0), step_count < max_steps)
 
@@ -417,15 +429,32 @@ def faststochsimsolve(
         key_step, key_next = jax.random.split(key_current)
         key_solver, key_controller = jax.random.split(key_step)
 
-        step_result, new_solver_state = solver.step(
-            network, t, x, a, solver_state, key=key_solver
-        )
-
-        new_controller_state = controller_state
         if controller is not None:
-            step_result, new_controller_state = controller.step(
-                t, step_result, controller_state, key_controller
+            a0 = jnp.sum(a)
+            step_result, new_solver_state = jax.lax.cond(
+                a0 > 0,
+                lambda a_arg: solver.step(
+                    network, t, x, a_arg, solver_state, key=key_solver
+                ),
+                lambda _a_arg: (
+                    SimulationStep(
+                        x_new=x,
+                        dt=jnp.asarray(jnp.inf, dtype=t.dtype),
+                        reaction_idx=reaction_null,
+                        propensities=a_zeros,
+                    ),
+                    solver_state,
+                ),
+                a,
             )
+            step_result, new_controller_state = controller.step(
+                t, x, step_result, controller_state, key_controller
+            )
+        else:
+            step_result, new_solver_state = solver.step(
+                network, t, x, a, solver_state, key=key_solver
+            )
+            new_controller_state = controller_state
 
         new_t, new_x, _ = _clamp_step_to_horizon(
             t, x, T, step_result, reaction_null, a_zeros
