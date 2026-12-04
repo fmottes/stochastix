@@ -72,7 +72,7 @@ class TauLeaping(AbstractStochasticSolver):
         self.epsilon = epsilon
         self.tau_min = tau_min
 
-    def propensities(self, network: ReactionNetwork, x: jnp.ndarray, t: float):
+    def propensities(self, network: ReactionNetwork, x: jax.Array, t: float):
         """Compute reaction propensities at the current state.
 
         Args:
@@ -87,8 +87,8 @@ class TauLeaping(AbstractStochasticSolver):
 
     def _delta_x(
         self,
-        stoichiometry_matrix: jnp.ndarray | list[list[int | float]],
-        reaction_counts: jnp.ndarray,
+        stoichiometry_matrix: jax.Array | list[list[int | float]],
+        reaction_counts: jax.Array,
     ):
         """Update the state based on a vector of reaction counts.
 
@@ -107,7 +107,7 @@ class TauLeaping(AbstractStochasticSolver):
         stoichiometry_matrix = jnp.asarray(stoichiometry_matrix)
         return jnp.dot(stoichiometry_matrix, reaction_counts)
 
-    def _compute_tau(self, network: ReactionNetwork, x: jnp.ndarray, a: jnp.ndarray):
+    def _compute_tau(self, network: ReactionNetwork, x: jax.Array, a: jax.Array):
         """Compute leap size tau using the Cao et al. (2006) algorithm.
 
         The algorithm selects tau to satisfy both mean and variance constraints:
@@ -191,8 +191,8 @@ class TauLeaping(AbstractStochasticSolver):
         self,
         network: ReactionNetwork,
         t: jnp.floating,
-        x: jnp.ndarray,
-        a: jnp.ndarray,
+        x: jax.Array,
+        a: jax.Array,
         state,
         *,
         key: jax.random.PRNGKey,

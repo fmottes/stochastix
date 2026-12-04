@@ -2,36 +2,48 @@
 
 from __future__ import annotations
 
+import equinox as eqx
+import jax
 import jax.numpy as jnp
 
 
-def algebraic_sigmoid(x: jnp.ndarray):
+def algebraic_sigmoid(x: jax.Array | float) -> jax.Array:
     r"""Compute an algebraic sigmoid function.
 
     Gradient of this function decays much more slowly in the tails than the standard sigmoid function.
     It is defined as:
 
     .. math::
-        f(x) = 0.5 + (x / (2 * \\sqrt(1 + x^2)))
+        f(x) = 0.5 + (x / (2 * \sqrt{1 + x^2}))
 
     Args:
         x: The input array.
 
     Returns:
         The algebraic sigmoid of the input array.
-
     """
-    return 0.5 + (x / (2 * jnp.sqrt(1 + x**2)))
+    x_arr = jnp.asarray(x, dtype=jnp.result_type(x, float))
+    one = jnp.asarray(1.0, dtype=x_arr.dtype)
+    half = jnp.asarray(0.5, dtype=x_arr.dtype)
+    two = jnp.asarray(2.0, dtype=x_arr.dtype)
+    h = jnp.hypot(one, x_arr)
+    pos = half + x_arr / (two * h)
+    # Rationalized negative branch avoids catastrophic cancellation for x << 0:
+    # 0.5 + x/(2h) = (h + x)/(2h) = 1 / (2h * (h - x)) = (0.5 / h) * (1 / (h - x)).
+    # Factored form keeps all intermediates finite even for very large |x|.
+    safe_h_minus_x = jnp.where(x_arr < 0, h - x_arr, one)
+    neg = (half / h) * (one / safe_h_minus_x)
+    return jnp.where(x_arr >= 0, pos, neg)
 
 
 def rate_constant_conc_to_count(
-    rate_constant: jnp.ndarray | float,
-    reaction_order: float | jnp.floating | jnp.integer,
-    volume: float | jnp.floating,
+    rate_constant: jax.Array | float,
+    reaction_order: float | jax.Array,
+    volume: float | jax.Array,
     use_molar_units: bool = True,
-    avogadro_number: float | jnp.floating | None = None,
+    avogadro_number: float | jax.Array | None = None,
     return_log: bool = False,
-) -> jnp.ndarray:
+) -> jax.Array:
     """Convert a concentration-based rate constant to a count-based constant.
 
     This converts the macroscopic (deterministic ODE) rate constant ``k`` to the
@@ -53,43 +65,53 @@ def rate_constant_conc_to_count(
 
     Returns:
         The propensity constant ``c`` (or its log10 if ``return_log`` is True).
+
+    Raises:
+        ValueError: If ``volume`` or ``avogadro_number`` is non-positive, or if ``reaction_order`` is None.
     """
+    if reaction_order is None:
+        raise ValueError('reaction_order must be provided.')
+
     # Normalize dtypes to a common floating dtype for stable numeric ops
     k = jnp.asarray(rate_constant)
     vol = jnp.asarray(volume)
-    common_dtype = jnp.result_type(k, vol, jnp.array(1.0))
+    common_dtype = jnp.result_type(k, vol, float)
     k = k.astype(common_dtype)
     vol = vol.astype(common_dtype)
 
-    if jnp.any(vol <= 0):
-        raise ValueError(
-            'volume must be positive to compute a logarithm-based conversion.'
-        )
-    if reaction_order is None:
-        raise ValueError('reaction_order must be provided.')
+    vol_msg = 'volume must be positive to compute a logarithm-based conversion.'
+    if isinstance(vol, jax.core.Tracer):
+        vol = eqx.error_if(vol, jnp.any(vol <= 0), vol_msg)
+    elif bool(jnp.any(vol <= 0)):
+        raise ValueError(vol_msg)
 
     m = jnp.asarray(reaction_order, dtype=common_dtype)
     one_minus_m = 1 - m
 
     # log10(k)
     tiny = jnp.finfo(k.dtype).tiny
-    # Use maximum to avoid dtype surprises from clip with mixed dtypes
     log10_k = jnp.log10(jnp.maximum(k, tiny))
+
+    safe_vol = jnp.where(vol > 0, vol, jnp.asarray(1.0, dtype=common_dtype))
 
     # log10 of scaling base
     if use_molar_units:
-        NA = 6.02214076e23 if avogadro_number is None else avogadro_number
-        NA = jnp.asarray(NA, dtype=common_dtype)
-        if jnp.any(NA <= 0):
-            raise ValueError('avogadro_number must be positive when provided.')
-        log10_base = jnp.log10(vol) + jnp.log10(NA)
+        na_raw = 6.02214076e23 if avogadro_number is None else avogadro_number
+        na = jnp.asarray(na_raw, dtype=common_dtype)
+        na_msg = 'avogadro_number must be positive when provided.'
+        if isinstance(na, jax.core.Tracer):
+            na = eqx.error_if(na, jnp.any(na <= 0), na_msg)
+        elif bool(jnp.any(na <= 0)):
+            raise ValueError(na_msg)
+        safe_na = jnp.where(na > 0, na, jnp.asarray(1.0, dtype=common_dtype))
+        log10_base = jnp.log10(safe_vol) + jnp.log10(safe_na)
     else:
-        log10_base = jnp.log10(vol)
+        log10_base = jnp.log10(safe_vol)
 
     log10_c = log10_k + one_minus_m * log10_base
 
     if return_log:
         return jnp.where(k <= 0, -jnp.inf, log10_c)
 
-    c = jnp.power(10.0, log10_c)
-    return jnp.where(k <= 0, 0.0, c)
+    c = jnp.power(jnp.asarray(10.0, dtype=common_dtype), log10_c)
+    return jnp.where(k <= 0, jnp.asarray(0.0, dtype=common_dtype), c)

@@ -93,3 +93,45 @@ def test_plot_abundance_dynamic_input_validation():
 
     with pytest.raises(ValueError, match='time_unit must be one of'):
         plot_abundance_dynamic(results, time_unit='invalid')
+
+    with pytest.raises(ValueError, match='species_labels length'):
+        plot_abundance_dynamic(results, species=['S0', 'S1'], species_labels=['only1'])
+
+
+def test_plot_abundance_dynamic_batched_legend_false_ms_and_no_reactions():
+    import warnings
+
+    times = jnp.linspace(0, 10, 20)
+    x_single = jnp.vstack([jnp.sin(times), jnp.cos(times)]).T
+
+    # Batched results with legend=False should not add invisible legend lines
+    batched = SimulationResults(
+        t=jnp.stack([times, times], axis=0),
+        x=jnp.stack([x_single, x_single * 2.0], axis=0),
+        propensities=jnp.zeros((2, 19, 2)),
+        reactions=jnp.zeros((2, 19), dtype=jnp.int32),
+        species=('S0', 'S1'),
+        time_overflow=jnp.array([False, False]),
+    )
+    fig, ax = plot_abundance_dynamic(
+        batched, time_unit='ms', base_time_unit='s', legend=False
+    )
+    assert len(ax.get_lines()) == 4  # 2 trajectories x 2 species, no dummy legend lines
+    assert ax.get_legend() is None
+    assert ax.get_xlabel() == 'time [ms]'
+    plt.close(fig)
+
+    # Results without reactions (e.g. MeanFieldModel / interpolated) should not warn
+    no_rxn = SimulationResults(
+        t=times,
+        x=x_single,
+        propensities=None,
+        reactions=None,
+        species=('S0', 'S1'),
+        time_overflow=None,
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        fig, ax = plot_abundance_dynamic(no_rxn)
+        plt.close(fig)
+    assert not caught

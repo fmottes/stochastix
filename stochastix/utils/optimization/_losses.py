@@ -88,7 +88,12 @@ def reinforce_loss(stop_returns_grad: bool = True):
         )
         log_ps = log_prob_fn(fixed_results)
 
-        advantages = returns - jax.lax.stop_gradient(baseline)
+        advantages = jnp.asarray(returns) - jax.lax.stop_gradient(baseline)
+        if advantages.ndim > 0 and advantages.shape != log_ps.shape:
+            raise ValueError(
+                f'advantages must be scalar or match log_ps shape {log_ps.shape}, '
+                f'got {advantages.shape}.'
+            )
 
         loss = -jnp.sum(log_ps * advantages)
 

@@ -201,18 +201,18 @@ class SimulationResults(eqx.Module):
     """
 
     x: typing.Any
-    t: jnp.ndarray
-    propensities: jnp.ndarray
-    reactions: jnp.ndarray
+    t: jax.Array
+    propensities: jax.Array
+    reactions: jax.Array
     time_overflow: bool
     species: tuple[str, ...]
 
     def __init__(
         self,
         x: typing.Any,
-        t: jnp.ndarray,
-        propensities: jnp.ndarray | None = None,
-        reactions: jnp.ndarray | None = None,
+        t: jax.Array,
+        propensities: jax.Array | None = None,
+        reactions: jax.Array | None = None,
         time_overflow: bool | None = None,
         species: tuple[str, ...] | None = None,
     ):
@@ -223,7 +223,7 @@ class SimulationResults(eqx.Module):
         self.time_overflow = time_overflow
         self.species = species
 
-    def __getitem__(self, idx: int | slice | jnp.ndarray) -> SimulationResults:
+    def __getitem__(self, idx: int | slice | jax.Array) -> SimulationResults:
         """Allows indexing into a batch of simulation results.
 
         This method enables accessing individual or slices of simulations from a

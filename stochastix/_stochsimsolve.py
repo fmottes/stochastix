@@ -163,9 +163,9 @@ def _initialize_simulation(
 
 @eqx.filter_jit
 def stochsimsolve(
-    key: jnp.ndarray,
+    key: jax.Array,
     network: ReactionNetwork,
-    x0: jnp.ndarray | dict[str, float] | typing.Any,
+    x0: jax.Array | dict[str, float] | typing.Any,
     t0: float = 0.0,
     T: float = 3600.0,
     max_steps: int = int(1e5),
@@ -352,9 +352,9 @@ def stochsimsolve(
 
 @eqx.filter_jit
 def faststochsimsolve(
-    key: jnp.ndarray,
+    key: jax.Array,
     network: ReactionNetwork,
-    x0: jnp.ndarray | dict[str, float] | typing.Any,
+    x0: jax.Array | dict[str, float] | typing.Any,
     t0: float = 0.0,
     T: float = 3600.0,
     max_steps: int = int(1e5),

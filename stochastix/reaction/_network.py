@@ -524,15 +524,13 @@ class ReactionNetwork(eqx.Module):
         # convert back to pytree matching the original input template
         return state_to_pytree(x_template, self.species, dxdt)
 
-    def ode_rhs(self, t: jnp.floating, x: jnp.ndarray, args: Any = None) -> jnp.ndarray:
+    def ode_rhs(self, t: jnp.floating, x: jax.Array, args: Any = None) -> jax.Array:
         """The right-hand side of the ODE system. Alias for `vector_field`."""
         return self.vector_field(t, x, args)
 
     # --- Chemical Langevin Equation (SDE) ---
 
-    def drift_fn(
-        self, t: jnp.floating, x: jnp.ndarray, args: Any = None
-    ) -> jnp.ndarray:
+    def drift_fn(self, t: jnp.floating, x: jax.Array, args: Any = None) -> jax.Array:
         """The drift function for the Chemical Langevin Equation (CLE).
 
         The CLE is given by: `dX_t = f(t, X_t) dt + g(t, X_t) dW_t`. This
@@ -557,15 +555,13 @@ class ReactionNetwork(eqx.Module):
 
         return stoichiometry_matrix @ propensities
 
-    def cle_drift(
-        self, t: jnp.floating, x: jnp.ndarray, args: Any = None
-    ) -> jnp.ndarray:
+    def cle_drift(self, t: jnp.floating, x: jax.Array, args: Any = None) -> jax.Array:
         """The drift function `f(t, X_t)` for the Chemical Langevin Equation (CLE). Alias for `drift_fn`."""
         return self.drift_fn(t, x, args)
 
     def noise_coupling(
-        self, t: jnp.floating, x: jnp.ndarray, args: Any = None
-    ) -> jnp.ndarray:
+        self, t: jnp.floating, x: jax.Array, args: Any = None
+    ) -> jax.Array:
         """The noise coupling matrix for the Chemical Langevin Equation (CLE).
 
         The CLE is given by: `dX_t = f(t, X_t) dt + g(t, X_t) dW_t`. This
@@ -599,14 +595,14 @@ class ReactionNetwork(eqx.Module):
         return diffusion_matrix
 
     def cle_diffusion(
-        self, t: jnp.floating, x: jnp.ndarray, args: Any = None
-    ) -> jnp.ndarray:
+        self, t: jnp.floating, x: jax.Array, args: Any = None
+    ) -> jax.Array:
         """The diffusion function `g(t, X_t)` for the Chemical Langevin Equation (CLE). Alias for `noise_coupling`."""
         return self.noise_coupling(t, x, args)
 
     def diffusion_fn(
-        self, t: jnp.floating, x: jnp.ndarray, args: Any = None
-    ) -> jnp.ndarray:
+        self, t: jnp.floating, x: jax.Array, args: Any = None
+    ) -> jax.Array:
         """The diffusion function `g(t, X_t)` for the Chemical Langevin Equation (CLE). Alias for `noise_coupling`."""
         return self.noise_coupling(t, x, args)
 
@@ -615,8 +611,8 @@ class ReactionNetwork(eqx.Module):
         return ODETerm(self.vector_field)
 
     def diffusion_coeff_matrix(
-        self, t: jnp.floating, x: jnp.ndarray, args: Any = None
-    ) -> jnp.ndarray:
+        self, t: jnp.floating, x: jax.Array, args: Any = None
+    ) -> jax.Array:
         """The diffusion coefficient matrix for the Fokker-Planck equation.
 
         This matrix, `D(t, X_t)`, is defined as `g @ g.T`, where `g` is the
@@ -645,8 +641,8 @@ class ReactionNetwork(eqx.Module):
         return diffusion_matrix
 
     def diffusion_coeff(
-        self, t: jnp.floating, x: jnp.ndarray, args: Any = None
-    ) -> jnp.ndarray:
+        self, t: jnp.floating, x: jax.Array, args: Any = None
+    ) -> jax.Array:
         """The diffusion coefficient for the Fokker-Planck equation. Alias for `diffusion_coeff_matrix`."""
         return self.diffusion_coeff_matrix(t, x, args)
 
@@ -656,7 +652,7 @@ class ReactionNetwork(eqx.Module):
         t0: float = 0.0,
         tol: float = 1e-3,
         *,
-        key: jnp.ndarray = None,
+        key: jax.Array = None,
     ) -> MultiTerm:
         """Returns a `MultiTerm` for solving the system as an SDE with `diffrax`.
 

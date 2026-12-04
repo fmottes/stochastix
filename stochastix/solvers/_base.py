@@ -6,6 +6,7 @@ import abc
 import typing
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 
 if typing.TYPE_CHECKING:
@@ -22,10 +23,10 @@ class SimulationStep(typing.NamedTuple):
         propensities: The propensities at the beginning of the step.
     """
 
-    x_new: jnp.ndarray
-    dt: jnp.ndarray
-    reaction_idx: jnp.ndarray
-    propensities: jnp.ndarray
+    x_new: jax.Array
+    dt: jax.Array
+    reaction_idx: jax.Array
+    propensities: jax.Array
 
 
 class AbstractStochasticSolver(eqx.Module):
@@ -49,10 +50,10 @@ class AbstractStochasticSolver(eqx.Module):
         self,
         network: ReactionNetwork,
         t: jnp.floating,
-        x: jnp.ndarray,
-        a: jnp.ndarray,
+        x: jax.Array,
+        a: jax.Array,
         *,
-        key: jnp.ndarray,
+        key: jax.Array,
     ):
         """Initialize the solver's state.
 
@@ -73,9 +74,9 @@ class AbstractStochasticSolver(eqx.Module):
     def propensities(
         self,
         network: ReactionNetwork,
-        x: jnp.ndarray,
+        x: jax.Array,
         t: jnp.floating,
-    ) -> jnp.ndarray:
+    ) -> jax.Array:
         """Compute the reaction propensities.
 
         Args:
@@ -92,11 +93,11 @@ class AbstractStochasticSolver(eqx.Module):
         self,
         network: ReactionNetwork,
         t: jnp.floating,
-        x: jnp.ndarray,
-        a: jnp.ndarray,
+        x: jax.Array,
+        a: jax.Array,
         state,
         *,
-        key: jnp.ndarray,
+        key: jax.Array,
     ) -> tuple[SimulationStep, ...]:
         """Perform a single step of the solver.
 
@@ -115,9 +116,9 @@ class AbstractStochasticSolver(eqx.Module):
     @abc.abstractmethod
     def _delta_x(
         self,
-        stoichiometry_matrix: jnp.ndarray | list[list[int | float]],
-        reaction_selection: jnp.ndarray,
-    ) -> jnp.ndarray:
+        stoichiometry_matrix: jax.Array | list[list[int | float]],
+        reaction_selection: jax.Array,
+    ) -> jax.Array:
         """Calculate the change in state based on the selected reaction(s).
 
         Args:

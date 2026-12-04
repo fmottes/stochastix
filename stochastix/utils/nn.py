@@ -21,8 +21,8 @@ class Linear(eqx.Module):
         use_bias: Boolean flag indicating whether bias is used.
     """
 
-    weights: jnp.ndarray
-    bias: jnp.ndarray | None
+    weights: jax.Array
+    bias: jax.Array | None
     in_features: int | Literal['scalar'] = eqx.field(static=True)
     out_features: int | Literal['scalar'] = eqx.field(static=True)
     use_bias: bool = eqx.field(static=True)
@@ -36,7 +36,7 @@ class Linear(eqx.Module):
         bias_init: Callable | None = None,
         dtype=None,
         *,
-        key: jnp.ndarray,
+        key: jax.Array,
     ):
         """Initialize the Linear layer.
 
@@ -53,7 +53,7 @@ class Linear(eqx.Module):
         in_size = 1 if in_features == 'scalar' else in_features
         out_size = 1 if out_features == 'scalar' else out_features
         if dtype is None:
-            dtype = jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
+            dtype = jnp.result_type(float)
 
         if weight_init is None:
             weight_init = jax.nn.initializers.glorot_uniform()
@@ -72,9 +72,9 @@ class Linear(eqx.Module):
 
     def __call__(
         self,
-        x: jnp.ndarray,
+        x: jax.Array,
         *,
-        key: jnp.ndarray | None = None,
+        key: jax.Array | None = None,
     ):
         """Apply the linear transformation.
 
@@ -85,8 +85,9 @@ class Linear(eqx.Module):
         Returns:
             The transformed array.
         """
+        x = jnp.asarray(x)
         if self.in_features == 'scalar':
-            if jnp.shape(x) != ():
+            if x.shape != ():
                 raise ValueError(f'Expected input shape () but got {x.shape}')
             x = jnp.broadcast_to(x, (1,))
 
@@ -118,9 +119,9 @@ class MultiLayerPerceptron(eqx.Module, strict=True):
         use_final_bias: Whether to use a bias in the final layer.
     """
 
-    layers: tuple[eqx.nn.Linear, ...]
-    activation: Callable
-    final_activation: Callable
+    layers: tuple[Linear, ...]
+    activation: Callable = eqx.field(static=True)
+    final_activation: Callable = eqx.field(static=True)
     in_size: int | Literal['scalar'] = eqx.field(static=True)
     out_size: int | Literal['scalar'] = eqx.field(static=True)
     hidden_sizes: tuple[int, ...] = eqx.field(static=True)
@@ -140,7 +141,7 @@ class MultiLayerPerceptron(eqx.Module, strict=True):
         bias_init: Callable | None = None,
         dtype=None,
         *,
-        key: jnp.ndarray,
+        key: jax.Array,
     ):
         """Initialize the MultiLayerPerceptron.
 
@@ -165,7 +166,7 @@ class MultiLayerPerceptron(eqx.Module, strict=True):
                 initialisation. (Keyword only argument.)
         """
         if dtype is None:
-            dtype = jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
+            dtype = jnp.result_type(float)
         all_sizes = [in_size, *hidden_sizes, out_size]
         keys = rng.split(key, len(all_sizes) - 1)
         layers = []
@@ -193,7 +194,7 @@ class MultiLayerPerceptron(eqx.Module, strict=True):
         self.use_bias = use_bias
         self.use_final_bias = use_final_bias
 
-    def __call__(self, x: jnp.ndarray, *, key: jnp.ndarray | None = None):
+    def __call__(self, x: jax.Array, *, key: jax.Array | None = None):
         """Execute the forward pass of the MLP.
 
         Args:

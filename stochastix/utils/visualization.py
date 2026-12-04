@@ -8,14 +8,25 @@ from typing import Any, Literal
 
 import matplotlib.pyplot as plt
 
+from .._state_utils import pytree_to_state
+
 if typing.TYPE_CHECKING:
     from .._simulation_results import SimulationResults
+
+TimeUnit = Literal['ms', 's', 'm', 'h', 'd']
+
+
+def _maybe_clean(results: SimulationResults) -> SimulationResults:
+    """Clean trajectory padding when reaction history is present."""
+    if results.reactions is None:
+        return results
+    return results.clean()
 
 
 def plot_abundance_dynamic(
     ssa_results: SimulationResults,
     species: str | list[str] | tuple[str, ...] = '*',
-    time_unit: Literal['s', 'm', 'h', 'd'] = 's',
+    time_unit: TimeUnit = 's',
     figsize: tuple[float, float] = (9, 6),
     line_alpha: float = 0.5,
     log_x_scale: bool = False,
@@ -24,7 +35,7 @@ def plot_abundance_dynamic(
     ax: plt.Axes | None = None,
     species_labels: list[str] | None = None,
     legend: bool = True,
-    base_time_unit: Literal['s', 'm', 'h', 'd'] = 's',
+    base_time_unit: TimeUnit = 's',
 ) -> tuple[plt.Figure | None, plt.Axes]:
     """Plot the time evolution of molecular abundances.
 
@@ -32,7 +43,7 @@ def plot_abundance_dynamic(
         ssa_results: A SimulationResults object containing time points and abundances.
         species: The species to plot. Can be "*" for all species, a single
             species name, or a list/tuple of species names.
-        time_unit: The time unit for the x-axis ('s', 'm', 'h', 'd').
+        time_unit: The time unit for the x-axis ('ms', 's', 'm', 'h', 'd').
         figsize: The figure size (width, height).
         line_alpha: The transparency of the plot lines.
         log_x_scale: Whether to use a logarithmic scale for the x-axis.
@@ -43,7 +54,7 @@ def plot_abundance_dynamic(
         species_labels: A list of custom labels for the species. If None,
             the species names from `ssa_results` are used.
         legend: Whether to display the legend.
-        base_time_unit: Time unit of ssa_results.t (used for conversion to time_unit).
+        base_time_unit: Time unit of ssa_results.t ('ms', 's', 'm', 'h', 'd').
 
     Returns:
         A tuple `(fig, ax)`, where `fig` is the `matplotlib.figure.Figure`
@@ -52,11 +63,15 @@ def plot_abundance_dynamic(
 
     Raises:
         ValueError: If `ssa_results` is missing required attributes, `time_unit`
-            is invalid, or a species name is not found.
+            or `base_time_unit` is invalid, a species name is not found, or
+            `species_labels` length does not match the selected species.
     """
     # Input validation
     if not hasattr(ssa_results, 't') or not hasattr(ssa_results, 'x'):
         raise ValueError("ssa_results must have 't' and 'x' attributes")
+
+    if getattr(ssa_results, 'species', None) is None:
+        raise ValueError('ssa_results.species must be set to plot abundances.')
 
     valid_time_units = {'ms': 1e-3, 's': 1, 'm': 60, 'h': 3600, 'd': 86400}
     if time_unit not in valid_time_units:
@@ -66,8 +81,6 @@ def plot_abundance_dynamic(
         raise ValueError(
             f'base_time_unit must be one of {list(valid_time_units.keys())}'
         )
-
-    from .._stochsimsolve import pytree_to_state
 
     # Handle species selection
     if species == '*':
@@ -80,7 +93,6 @@ def plot_abundance_dynamic(
                 f"Species '{species}' not found in ssa_results.species"
             ) from e
     else:
-        # Handle iterable of species names
         indices = []
         for sp in species:
             try:
@@ -90,10 +102,17 @@ def plot_abundance_dynamic(
                     f"Species '{sp}' not found in ssa_results.species"
                 ) from e
 
+    if species_labels is not None and len(species_labels) != len(indices):
+        raise ValueError(
+            f'species_labels length ({len(species_labels)}) must match number of '
+            f'selected species ({len(indices)}).'
+        )
+
     # Set default grid parameters
     grid_params = grid_params or {'alpha': 0.2}
 
     # Create figure and axes
+    user_supplied_ax = ax is not None
     if ax is None:
         fig, ax = plt.subplots(figsize=figsize)
     else:
@@ -106,13 +125,31 @@ def plot_abundance_dynamic(
     colors = prop_cycle.by_key()['color']
     color_cycle = itertools.cycle(colors)
 
-    if ax is not None:
-        # Advance the color cycle by the number of lines already on the axes
+    if user_supplied_ax:
         num_existing_lines = len(ax.get_lines())
         for _ in range(num_existing_lines):
             next(color_cycle)
 
-    xs = pytree_to_state(ssa_results.x, ssa_results.species)
+    # Clean and convert trajectories once outside the species loop.
+    is_batched = ssa_results.t.ndim > 1
+    if not is_batched:
+        cleaned = _maybe_clean(ssa_results)
+        single_ts = cleaned.t / rescale_time
+        single_xs = pytree_to_state(cleaned.x, ssa_results.species)
+        batched_trajs = None
+    else:
+        n_batch = ssa_results.t.shape[0]
+        batched_trajs = []
+        for i in range(n_batch):
+            cleaned_i = _maybe_clean(ssa_results[i])
+            batched_trajs.append(
+                (
+                    cleaned_i.t / rescale_time,
+                    pytree_to_state(cleaned_i.x, ssa_results.species),
+                )
+            )
+        single_ts = None
+        single_xs = None
 
     # Iterate over selected species
     for label_idx, idx in enumerate(indices):
@@ -121,33 +158,27 @@ def plot_abundance_dynamic(
             if species_labels is None
             else species_labels[label_idx]
         )
-        color = next(color_cycle)  # Assign a color to this species
+        color = next(color_cycle)
 
-        if xs.ndim <= 2:
-            results = ssa_results.clean()
-            ts = results.t / rescale_time
+        if not is_batched:
             ax.plot(
-                ts,
-                pytree_to_state(results.x, ssa_results.species)[:, idx],
+                single_ts,
+                single_xs[:, idx],
                 alpha=line_alpha,
-                label=label,
+                label=label if legend else None,
                 color=color,
             )
         else:
-            # Handle batched results
-            for i in range(xs.shape[0]):
-                current_results = ssa_results[i].clean()
-                ts = current_results.t / rescale_time
+            for ts_i, xs_i in batched_trajs:
                 ax.plot(
-                    ts,
-                    pytree_to_state(current_results.x, ssa_results.species)[:, idx],
+                    ts_i,
+                    xs_i[:, idx],
                     alpha=line_alpha,
                     color=color,
                 )
 
-            # Plot an invisible line with the label for the legend
-            label = label if legend else None
-            ax.plot([], [], label=label, color=color, alpha=0.5, lw=2)
+            if legend:
+                ax.plot([], [], label=label, color=color, alpha=0.5, lw=2)
 
     ax.grid(**grid_params)
 

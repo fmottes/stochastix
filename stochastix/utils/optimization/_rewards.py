@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import jax
 import jax.numpy as jnp
 
 from ..._simulation_results import SimulationResults
+from ..._state_utils import pytree_to_state
 
 
-def steady_state_distance(from_t=0.0, species=0):
+def steady_state_distance(from_t: float = 0.0, species: int | str = 0):
     """Compute the distance from a target steady state.
 
     Args:
@@ -18,25 +20,24 @@ def steady_state_distance(from_t=0.0, species=0):
         A function that takes SimulationResults and a target steady-state
         value and returns the absolute distance from the target.
     """
-    # check if species is an integer or string
     if not isinstance(species, int | str):
         raise TypeError('species must be an integer or a string')
 
-    def _loss(ssa_results: SimulationResults, target_ss: jnp.ndarray):
-        # if species is a string, get its index
+    def _loss(ssa_results: SimulationResults, target_ss: jax.Array | float):
         if isinstance(species, str):
             _species = ssa_results.species.index(species)
         else:
             _species = species
 
+        x = pytree_to_state(ssa_results.x, ssa_results.species)
         return jnp.where(
-            ssa_results.t < from_t, 0, jnp.abs(ssa_results.x[:, _species] - target_ss)
+            ssa_results.t < from_t, 0.0, jnp.abs(x[:, _species] - target_ss)
         )
 
     return _loss
 
 
-def neg_final_state_distance(species=0, distance='L1'):
+def neg_final_state_distance(species: int | str = 0, distance: str = 'L1'):
     """Compute the negative distance from a target final state.
 
     This is useful for creating a reward function where the goal is to minimize
@@ -51,7 +52,6 @@ def neg_final_state_distance(species=0, distance='L1'):
         and returns a reward vector. The reward is non-zero only at the final
         step of the simulation.
     """
-    # check if species is an integer or string
     if not isinstance(species, int | str):
         raise TypeError('species must be an integer or a string')
 
@@ -62,32 +62,29 @@ def neg_final_state_distance(species=0, distance='L1'):
     else:
         raise ValueError("distance must be 'L1' or 'L2'")
 
-    def rewards_fn(ssa_results: SimulationResults, target_ss: jnp.ndarray):
-        i = jnp.where(ssa_results.reactions < 0, size=1, fill_value=-2)[0]
+    def rewards_fn(ssa_results: SimulationResults, target_ss: jax.Array | float):
+        # Match terminal no-reaction markers (-1), ignoring controller events (e.g. -2).
+        i = jnp.where(ssa_results.reactions == -1, size=1, fill_value=-2)[0][0]
 
-        # if the simulation ends with a valid reaction, we need to consider the last state
+        # If the simulation ends with a valid reaction (no -1 marker), use the last index.
         i = jnp.maximum(i, -1)
 
-        # if species is a string, get its index
         if isinstance(species, str):
             _species = ssa_results.species.index(species)
         else:
             _species = species
 
-        d = dist_fn(ssa_results.x[i, _species], target_ss)
+        x = pytree_to_state(ssa_results.x, ssa_results.species)
+        d = dist_fn(x[i, _species], target_ss)
 
-        rew = (
-            jnp.zeros_like(ssa_results.reactions, dtype=ssa_results.x.dtype)
-            .at[i]
-            .set(-d)
-        )
+        rew = jnp.zeros_like(ssa_results.reactions, dtype=x.dtype).at[i].set(-d)
 
         return rew
 
     return rewards_fn
 
 
-def rewards_from_state_metric(metric_fn, metric_type='cost'):
+def rewards_from_state_metric(metric_fn, metric_type: str = 'cost'):
     """Generate a reward function from the differences of a state metric.
 
     This is a general-purpose utility to create reward functions. It takes a
@@ -103,16 +100,20 @@ def rewards_from_state_metric(metric_fn, metric_type='cost'):
 
     Returns:
         A function that takes SimulationResults and computes a reward vector.
+
+    Raises:
+        ValueError: If ``metric_type`` is not ``'cost'`` or ``'reward'``.
     """
+    if metric_type not in ('cost', 'reward'):
+        raise ValueError(
+            f"metric_type must be 'cost' or 'reward', got {metric_type!r}."
+        )
 
     def _rewards(ssa_results: SimulationResults, **metric_kwargs):
         state_metrics = metric_fn(ssa_results, **metric_kwargs)
 
         if metric_type == 'reward':
-            rewards = jnp.diff(state_metrics)
-        elif metric_type == 'cost':
-            rewards = -jnp.diff(state_metrics)
-
-        return rewards
+            return jnp.diff(state_metrics)
+        return -jnp.diff(state_metrics)
 
     return _rewards

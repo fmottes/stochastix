@@ -121,11 +121,11 @@ class DGA(AbstractStochasticSolver):
         self,
         network: ReactionNetwork,
         t: jnp.floating,
-        x: jnp.ndarray,
-        a: jnp.ndarray,
+        x: jax.Array,
+        a: jax.Array,
         state: Any,
         *,
-        key: jnp.ndarray,
+        key: jax.Array,
     ) -> tuple[SimulationStep, None]:
         """Perform a single step of the Differentiable Gillespie Algorithm.
 
