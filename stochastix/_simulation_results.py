@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import typing
 import warnings
 
@@ -63,24 +64,77 @@ def _time_kernel_parameters(results, bandwidth):
     return jnp.where(valid, times, 0.0), valid, scale
 
 
-@eqx.filter_jit
-def _time_kernel_corrections(times, valid, scale, increments, observations, adaptive):
-    """Evaluate time-gradient corrections in cached, memory-bounded batches."""
+@functools.partial(jax.custom_jvp, nondiff_argnums=(5,))
+def _time_kernel_corrections_impl(
+    times: jax.Array,
+    valid: jax.Array,
+    scale: jax.Array,
+    increments: typing.Any,
+    observations: jax.Array,
+    adaptive: bool,
+):
+    """Return zero forward; inject time-kernel tangent/cotangent in AD."""
+    out_dtype_base = jnp.result_type(times, observations)
 
-    def _correction(observation):
+    def _zero_leaf(dx):
+        if dx is None:
+            return None
+        return jnp.zeros(
+            (observations.shape[0],) + dx.shape[1:],
+            dtype=jnp.result_type(dx.dtype, out_dtype_base),
+        )
+
+    return jtu.tree_map(_zero_leaf, increments, is_leaf=lambda leaf: leaf is None)
+
+
+@_time_kernel_corrections_impl.defjvp
+def _time_kernel_corrections_jvp(adaptive: bool, primals, tangents):
+    times, valid, scale, increments, observations = primals
+    d_times, _d_valid, _d_scale, _d_increments, d_observations = tangents
+
+    out_dtype_base = jnp.result_type(times, observations)
+
+    def _zero_leaf(dx):
+        if dx is None:
+            return None
+        return jnp.zeros(
+            (observations.shape[0],) + dx.shape[1:],
+            dtype=jnp.result_type(dx.dtype, out_dtype_base),
+        )
+
+    primal_out = jtu.tree_map(_zero_leaf, increments, is_leaf=lambda leaf: leaf is None)
+
+    def _tangent_for_obs(obs_pair):
+        observation, d_observation = obs_pair
         # Mask before arithmetic to keep padding out of autodiff.
         offset = jnp.where(valid, observation - times, 0.0)
         logits = offset * scale if adaptive else offset / scale
-        weights = jnp.where(valid, jax.nn.sigmoid(logits), 0.0)
-        weights = weights - jax.lax.stop_gradient(weights)
-        return jtu.tree_map(lambda dx: jnp.tensordot(weights, dx, axes=1), increments)
+        s = jax.nn.sigmoid(logits)
+        ds_dlogit = s * (1.0 - s)
+        d_offset = jnp.where(valid, d_observation - d_times, 0.0)
+        d_logit = d_offset * scale if adaptive else d_offset / scale
+        d_weights = jnp.where(valid, ds_dlogit * d_logit, 0.0)
+        return jtu.tree_map(
+            lambda dx: None if dx is None else jnp.tensordot(d_weights, dx, axes=1),
+            increments,
+            is_leaf=lambda leaf: leaf is None,
+        )
 
     # Checkpoint each observation so the scan transpose recomputes weights
     # rather than saving one event-sized residual per observation time.
-    return jax.lax.map(
-        eqx.filter_checkpoint(_correction, prevent_cse=False),
-        observations,
+    tangent_out = jax.lax.map(
+        eqx.filter_checkpoint(_tangent_for_obs, prevent_cse=False),
+        (observations, d_observations),
         batch_size=_TIME_KERNEL_BATCH_SIZE,
+    )
+    return primal_out, tangent_out
+
+
+@eqx.filter_jit
+def _time_kernel_corrections(times, valid, scale, increments, observations, adaptive):
+    """Evaluate time-gradient corrections in cached, memory-bounded batches."""
+    return _time_kernel_corrections_impl(
+        times, valid, scale, increments, observations, adaptive
     )
 
 
@@ -177,33 +231,35 @@ class SimulationResults(eqx.Module):
             SimulationResults: A new container with the subset of results
                 corresponding to the given index.
         """
-        is_pytree = not isinstance(self.x, jnp.ndarray)
-        if is_pytree:
-            # Assumes at least one leaf exists
-            first_leaf = jtu.tree_leaves(self.x)[0]
-            # Check if batched: >1 means batched (batch, time, species)
-            # ==1 means single trajectory (time, species) or initial/final (2, species)
-            is_batched = first_leaf.ndim > 1
-        else:
-            # Check if batched: >2 means batched (batch, time, species)
-            # ==2 means single trajectory (time, species) or initial/final (2, species)
-            is_batched = self.x.ndim > 2
+        is_batched = self.t.ndim > 1
 
         def _apply_idx(arr, is_scalar=False):
             if arr is None:
                 return None
 
-            arr_is_pytree = not isinstance(arr, jnp.ndarray)
+            arr_is_pytree = not eqx.is_array(arr)
 
             promoted_arr = arr
             if not is_batched:
                 if arr_is_pytree:
-                    promoted_arr = jtu.tree_map(lambda leaf: leaf[None, ...], arr)
+                    promoted_arr = jtu.tree_map(
+                        lambda leaf: (
+                            leaf[None, ...]
+                            if eqx.is_array(leaf) and leaf.ndim > 0
+                            else leaf
+                        ),
+                        arr,
+                    )
                 else:
                     promoted_arr = arr[None] if is_scalar else arr[None, ...]
 
-            if arr_is_pytree:  # is batched, index into pytree
-                return jtu.tree_map(lambda leaf: leaf[idx], promoted_arr)
+            if arr_is_pytree:  # is batched, index into pytree array leaves
+                return jtu.tree_map(
+                    lambda leaf: (
+                        leaf[idx] if eqx.is_array(leaf) and leaf.ndim > 0 else leaf
+                    ),
+                    promoted_arr,
+                )
 
             # else input is batched array, just index into array
             return promoted_arr[idx]
@@ -246,36 +302,15 @@ class SimulationResults(eqx.Module):
             )
             return self
 
-        # Check if this is initial/final only mode (shape (2, ...))
-        is_pytree = not isinstance(self.x, jnp.ndarray)
-        if is_pytree:
-            first_leaf = jtu.tree_leaves(self.x)[0]
-            is_initial_final_only = first_leaf.shape[0] == 2
-        else:
-            is_initial_final_only = self.x.shape[0] == 2
-
-        if is_initial_final_only:
-            warnings.warn(
-                'The `clean` method does not apply to initial/final only mode '
-                '(save_trajectory=False). Returning original object.'
-            )
-            return self
-
-        # Check if batched (already have is_pytree from above)
-        if is_pytree:
-            # Assumes at least one leaf exists
-            first_leaf = jtu.tree_leaves(self.x)[0]
-            is_batched = first_leaf.ndim > 1
-        else:
-            is_batched = self.x.ndim > 2
-
-        if is_batched:
+        if self.t.ndim > 1:
             raise NotImplementedError(
                 'The `clean` method does not currently support batched simulation results '
                 'because trajectories may have different lengths. To clean a specific '
                 'trajectory from a batch, first select it using indexing. For example: '
                 '`cleaned_result = batched_results[0].clean()`'
             )
+
+        is_pytree = not eqx.is_array(self.x)
         dt = jnp.diff(self.t)
 
         # Handle both exact solvers (1D reactions) and approximate solvers (2D reactions)
@@ -411,6 +446,15 @@ class SimulationResults(eqx.Module):
                 # checking the returned states so JIT cannot discard the guard.
                 x_interp = eqx.error_if(
                     x_interp, time_kernel_bw != 0, _TIME_KERNEL_HISTORY_ERROR
+                )
+            elif use_kernel and not isinstance(time_kernel_bw, str):
+                # Attach bandwidth validation to returned states so primal-only
+                # custom_jvp execution cannot DCE the runtime guard.
+                bw_arr = jnp.asarray(time_kernel_bw)
+                x_interp = eqx.error_if(
+                    x_interp,
+                    ~jnp.isfinite(bw_arr) | (bw_arr < 0),
+                    'time_kernel_bw must be finite and non-negative.',
                 )
 
             return SimulationResults(

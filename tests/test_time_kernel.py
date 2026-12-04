@@ -365,3 +365,41 @@ def test_batched_kernel_preserves_dynamic_state_metadata():
     assert actual.x['label'] == 'counts'
     assert actual.x['scalar'].shape == ()
     assert actual.x['scalar'] == 7.0
+
+
+def test_forward_only_interpolate_skips_time_kernel_work():
+    """Verify primal-only interpolate with adaptive kernel skips sigmoid/scan."""
+    results = _trajectory()
+    observations = jnp.linspace(0.1, 2.9, 64)
+    jaxpr = str(
+        jax.make_jaxpr(
+            lambda t, x: (
+                eqx.tree_at(lambda r: (r.t, r.x), results, (t, x))
+                .interpolate(observations)
+                .x
+            )
+        )(results.t, results.x)
+    )
+    assert 'logistic' not in jaxpr
+    assert 'dot_general' not in jaxpr
+
+
+def test_clean_rejects_batch_size_two_and_handles_single_step_trajectory():
+    """Verify clean() rejects batch size 2 and cleans max_steps=1 trajectories."""
+    results = _trajectory()
+    batched_two = eqx.filter_vmap(lambda _: results)(jnp.arange(2))
+    with pytest.raises(NotImplementedError, match='batched'):
+        batched_two.clean()
+
+    # Single-step trajectory with zero-duration padding (shape (2, 1))
+    padded_one_step = stx.SimulationResults(
+        x=jnp.array([[2.0], [2.0]]),
+        t=jnp.array([0.0, 0.0]),
+        propensities=jnp.array([[0.0]]),
+        reactions=jnp.array([-1]),
+        species=('A',),
+    )
+    cleaned = padded_one_step.clean()
+    assert cleaned.x.shape == (1, 1)
+    assert cleaned.t.shape == (1,)
+    assert cleaned.reactions.shape == (0,)
