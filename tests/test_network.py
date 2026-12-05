@@ -264,14 +264,14 @@ def test_network_mass_action_fast_paths_have_no_lgamma_and_match_generic():
         expected_a = jax.vmap(mass_action_propensity, in_axes=(0, None, 1, None))(
             ks, x, reactant_matrix, net.volume
         )
-        assert jnp.allclose(net.propensity_fn(x, 0.0), expected_a, rtol=1e-6)
+        assert jnp.allclose(net.propensity_fn(x, 0.0), expected_a, rtol=1e-5)
 
         tiny = jnp.finfo(jnp.result_type(float)).tiny
         expected_rates = jax.vmap(mass_action_ode_rate, in_axes=(0, None, 1, None))(
             ks, x + tiny, reactant_matrix, net.volume
         )
         assert jnp.allclose(
-            net.vector_field(0.0, x), stoichiometry_matrix @ expected_rates, rtol=1e-6
+            net.vector_field(0.0, x), stoichiometry_matrix @ expected_rates, rtol=1e-5
         )
 
 

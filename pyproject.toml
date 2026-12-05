@@ -19,7 +19,7 @@ authors = [
     { name = "Francesco Mottes", email = "fmottes@seas.harvard.edu" },
 ]
 license = { file = "LICENSE" }
-requires-python = ">=3.10,<4.0"
+requires-python = ">=3.11,<4.0"
 keywords = ["jax", "ssa", "gillespie", "stochastic", "simulation", "kinetic-models", "differentiable", "systems-biology"]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -34,9 +34,9 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Mathematics",
 ]
 dependencies = [
-    "jax>=0.6.2",
-    "equinox>=0.12.2",
-    "diffrax>=0.7.0",
+    "jax>=0.10.2",
+    "equinox>=0.13.8",
+    "diffrax>=0.7.2",
     "matplotlib>=3.9.1",
 ]
 
@@ -50,7 +50,7 @@ Documentation = "https://fmottes.github.io/stochastix/"
 [project.optional-dependencies]
 notebooks = [
     "ipykernel>=6.30.0",
-    "optax>=0.2.5",
+    "optax>=0.2.8",
     "tqdm>=4.67.1",
 ]
 
