@@ -43,8 +43,8 @@ class MichaelisMenten(AbstractKinetics):
     def __init__(
         self,
         enzyme: str | float,
-        k_cat: float,
-        k_m: float,
+        k_cat: float | jax.Array,
+        k_m: float | jax.Array,
         transform_k_cat: Callable | None = None,
         transform_k_m: Callable | None = None,
         *,

@@ -279,3 +279,42 @@ def test_wendland_c2_propagates_nan_and_handles_inf():
         kernel='wendland_c2',
     )
     assert jnp.all(jnp.isfinite(vals_inf))
+
+
+def test_kde_shifted_and_collapsed_float32_grids():
+    kde_1d_module = importlib.import_module('stochastix.analysis.kde_1d')
+    kde_common = importlib.import_module('stochastix.analysis._kde_common')
+
+    # Shifted float32 grid where grid[1] - grid[0] suffers catastrophic cancellation
+    x_shifted = jnp.array([1000.1, 1000.4, 1000.7, 1000.9], dtype=jnp.float32)
+    grid, vals = kde_1d_module.kde(
+        x_shifted,
+        n_grid_points=1000,
+        min_max_vals=(1000.0, 1001.0),
+        kernel='triangular',
+        bw_multiplier=1.5,
+        density=False,
+    )
+    grid_step = (grid[-1] - grid[0]) / jnp.asarray(999, dtype=grid.dtype)
+    dense = kde_1d_module._probs(
+        x_shifted,
+        grid,
+        jnp.ones_like(x_shifted),
+        grid_step,
+        jnp.asarray(1.5, dtype=jnp.float32),
+        jnp.asarray(0.0, dtype=jnp.float32),
+        density=False,
+        kernel_fn=kde_common._resolve_kernel_function('triangular'),
+    )
+    assert jnp.allclose(vals, dense, rtol=1e-4, atol=1e-5)
+    assert jnp.isclose(jnp.sum(vals), 4.0, atol=1e-4)
+
+    # Collapsed float32 grid where max_val > min_val in float64 but identical in float32
+    _, vals_collapsed = kde_1d_module.kde(
+        jnp.array([1e8], dtype=jnp.float32),
+        n_grid_points=5,
+        min_max_vals=(1e8, 1e8 + 1e-3),
+        kernel='triangular',
+        density=False,
+    )
+    assert jnp.allclose(vals_collapsed, jnp.full((5,), 0.2, dtype=jnp.float32))

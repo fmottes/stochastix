@@ -27,7 +27,7 @@ This is the API reference for `stochastix`. For usage examples and guides see [H
 
 **Systems**
 
-*   [`stochastix.System`][systems] : Convenience wrappers. Bundle a ReactionNetwork with a forward solver.
+*   [`StochasticModel` & `MeanFieldModel`][systems] : Convenience wrappers. Bundle a ReactionNetwork with a forward solver.
 
 
 **Analysis**
@@ -39,7 +39,7 @@ This is the API reference for `stochastix`. For usage examples and guides see [H
 *   [`stochastix.utils.optimization`][optimization] : Optimization utilities.
 *   [`stochastix.utils.visualization`][visualization] : Visualization utilities.
 *   [`stochastix.utils.nn`][neural-networks] : Neural network utilities for [neural kinetics](kinetics.md#neural-kinetic-laws).
-*   [`stochastix.utils.misc`][misc] : Miscellaneous utilities.
+*   [`stochastix.utils`][misc] : Miscellaneous utilities (`algebraic_sigmoid`, `rate_constant_conc_to_count`).
 
 
 

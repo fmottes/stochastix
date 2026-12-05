@@ -218,7 +218,8 @@ class TauLeaping(AbstractStochasticSolver):
         dt = self._compute_tau(network, x, a)
 
         # Sample reaction counts from Poisson distribution
-        means = a * dt
+        safe_dt = jnp.where(jnp.isfinite(dt), dt, 0.0)
+        means = a * safe_dt
         # Clip means to prevent numerical issues with very large values
         means = jnp.clip(means, 0.0, 1000.0)
 

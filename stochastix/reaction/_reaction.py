@@ -65,7 +65,9 @@ def _parse_reaction_string(reaction_string: str) -> tuple[dict, dict]:
         for term in side_str.split('+'):
             term = term.strip()
             if not term:
-                continue
+                raise ValueError(
+                    f"Invalid empty term in reaction string: '{reaction_string}'."
+                )
             # Match optional coefficient and species name across the entire term
             match = re.fullmatch(
                 r'(?:(\d+(?:\.\d+)?|\.\d+)\s*)?([A-Za-z_][A-Za-z0-9_]*)', term
@@ -73,6 +75,10 @@ def _parse_reaction_string(reaction_string: str) -> tuple[dict, dict]:
             if match:
                 coeff_str, species = match.groups()
                 coeff = float(coeff_str) if coeff_str else 1.0
+                if coeff <= 0:
+                    raise ValueError(
+                        f"Stoichiometric coefficient must be positive in term '{term}'."
+                    )
                 species_dict[species] += coeff
             else:
                 raise ValueError(f"Cannot parse term '{term}' in reaction string.")

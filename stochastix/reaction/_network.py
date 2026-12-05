@@ -184,7 +184,7 @@ class ReactionNetwork(eqx.Module):
         self._all_mass_action = self.n_reactions > 0 and all(
             isinstance(r.kinetics, MassAction) for r in reactions
         )
-        all_integer_reactant_coeffs = True
+        all_positive_int_reactant_coeffs = True
         max_reactant_coeff = 0.0
         max_total_order = 0.0
         for r in reactions:
@@ -194,13 +194,13 @@ class ReactionNetwork(eqx.Module):
                 rxn_order += c
                 max_reactant_coeff = max(max_reactant_coeff, c)
                 rounded_coeff = round(c)
-                if abs(c - rounded_coeff) > 1e-12:
-                    all_integer_reactant_coeffs = False
+                if c <= 0.0 or abs(c - rounded_coeff) > 1e-12:
+                    all_positive_int_reactant_coeffs = False
             max_total_order = max(max_total_order, rxn_order)
 
         self._massaction_fast_low_order2 = (
             self._all_mass_action
-            and all_integer_reactant_coeffs
+            and all_positive_int_reactant_coeffs
             and max_reactant_coeff <= 2.0
         )
         self._massaction_elementary_order2 = (

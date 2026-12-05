@@ -89,14 +89,16 @@ def _build_grid(
 
     grid = jnp.linspace(min_val, max_val, n_points)
     if n_points > 1:
-        raw_step = grid[1] - grid[0]
+        raw_step = (grid[-1] - grid[0]) / jnp.asarray(n_points - 1, dtype=grid.dtype)
         grid_step = jnp.where(
             raw_step > 0, raw_step, jnp.asarray(1e-6, dtype=grid.dtype)
         )
         is_uniform_positive = (
-            not isinstance(min_val, jax.core.Tracer)
-            and not isinstance(max_val, jax.core.Tracer)
-            and float(max_val) > float(min_val)
+            not isinstance(raw_step, jax.core.Tracer)
+            and math.isfinite(float(raw_step))
+            and float(raw_step) > 0.0
+            and math.isfinite(float(grid[0]))
+            and math.isfinite(float(grid[-1]))
         )
     else:
         grid_step = jnp.asarray(1.0, dtype=grid.dtype)

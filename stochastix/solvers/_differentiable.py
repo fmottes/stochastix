@@ -89,10 +89,12 @@ def _direct_straight_through_delta_x_jvp(reaction_grad: str, primals, tangents):
             weights = _reinmax(logits, sample, scale)
         else:
             perturbed = logits + gumbels
-            safe_perturbed = jnp.where(any_positive, perturbed, 0.0)
+            safe_perturbed = jnp.where(positive, perturbed, 0.0)
+            scaled = jnp.where(positive, safe_perturbed / scale, -jnp.inf)
+            logits_scaled = jnp.where(any_positive, scaled, 0.0)
             weights = jnp.where(
                 any_positive,
-                jax.nn.softmax(safe_perturbed / scale),
+                jax.nn.softmax(logits_scaled),
                 0.0,
             )
         return stoichiometry_matrix @ weights
@@ -256,10 +258,12 @@ class DifferentiableDirect(AbstractStochasticSolver):
             x_new = x + delta_x
         else:
             # Soft forward pass (inexact)
-            safe_perturbed = jnp.where(any_positive, perturbed_logits, 0.0)
+            safe_perturbed = jnp.where(positive, perturbed_logits, 0.0)
+            scaled = jnp.where(positive, safe_perturbed / self.logits_scale, -jnp.inf)
+            logits_scaled = jnp.where(any_positive, scaled, 0.0)
             reaction_weights = jnp.where(
                 any_positive,
-                jax.nn.softmax(safe_perturbed / self.logits_scale),
+                jax.nn.softmax(logits_scaled),
                 0.0,
             )
             delta_x_soft = self._delta_x_soft(stoichiometry_matrix, reaction_weights)
@@ -437,8 +441,14 @@ class DifferentiableFirstReaction(AbstractStochasticSolver):
                 jax.lax.stop_gradient(log_a0) - log_a0
             )
         else:
-            safe_neg_dt = jnp.where(any_positive, -dt_vec / self.logits_scale, 0.0)
-            reaction_weights = jnp.where(any_positive, jax.nn.softmax(safe_neg_dt), 0.0)
+            safe_neg_dt = jnp.where(positive, -dt_vec, 0.0)
+            scaled_neg_dt = jnp.where(
+                positive, safe_neg_dt / self.logits_scale, -jnp.inf
+            )
+            logits_scaled = jnp.where(any_positive, scaled_neg_dt, 0.0)
+            reaction_weights = jnp.where(
+                any_positive, jax.nn.softmax(logits_scaled), 0.0
+            )
             dt_soft = jnp.sum(reaction_weights * jnp.where(positive, dt_vec, 0.0))
 
         delta_x_soft = self._delta_x_soft(stoichiometry_matrix, reaction_weights)

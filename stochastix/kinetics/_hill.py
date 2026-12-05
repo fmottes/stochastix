@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import typing
 import warnings
 from collections.abc import Callable
 
@@ -34,19 +35,22 @@ def _validate_hill_param(
 def _hill_1d_response(
     X: jax.Array, K_in_counts: jax.Array | float, n: jax.Array | float
 ) -> jax.Array:
-    """Compute X^n / (K^n + X^n) safely, exact at X <= 0 with finite gradients."""
+    """Compute X^n / (K^n + X^n) safely, exact at X <= 0 and K <= 0 with finite gradients."""
     dtype = jnp.result_type(X, K_in_counts, n, float)
     X_f = jnp.asarray(X, dtype=dtype)
     K_f = jnp.asarray(K_in_counts, dtype=dtype)
     n_f = jnp.asarray(n, dtype=dtype)
 
-    tiny = jnp.finfo(dtype).tiny
-    safe_K = jnp.maximum(K_f, tiny)
+    one = jnp.asarray(1.0, dtype=dtype)
     pos_X = X_f > 0
-    safe_ratio = jnp.where(pos_X, jnp.maximum(X_f / safe_K, tiny), 1.0)
-    active = nn.sigmoid(n_f * jnp.log(safe_ratio))
-    zero_val = jnp.where(n_f > 0, 0.0, jnp.where(n_f < 0, 1.0, 0.5))
-    return jnp.where(pos_X, active, zero_val)
+    pos_K = K_f > 0
+    safe_X = jnp.where(pos_X, X_f, one)
+    safe_K = jnp.where(pos_K, K_f, one)
+    log_ratio = jnp.log(safe_X) - jnp.log(safe_K)
+    both_pos = nn.sigmoid(n_f * log_ratio)
+    zero_K_val = jnp.where(n_f > 0, 1.0, jnp.where(n_f < 0, 0.0, 0.5))
+    zero_X_val = jnp.where(n_f > 0, 0.0, jnp.where(n_f < 0, 1.0, 0.5))
+    return jnp.where(pos_X, jnp.where(pos_K, both_pos, zero_K_val), zero_X_val)
 
 
 class _AbstractHill1D(AbstractKinetics):
@@ -63,8 +67,8 @@ class _AbstractHill1D(AbstractKinetics):
     n: float | jax.Array
     transform_n: Callable = eqx.field(static=True)
 
-    _n_sign: float = 1.0
-    _require_positive_n: bool = True
+    _n_sign: typing.ClassVar[float] = 1.0
+    _require_positive_n: typing.ClassVar[bool] = True
 
     def __init__(
         self,
@@ -144,8 +148,8 @@ class HillActivator(_AbstractHill1D):
         ode_rate_fn: Calculate the Hill activator ODE rate.
     """
 
-    _n_sign: float = 1.0
-    _require_positive_n: bool = True
+    _n_sign: typing.ClassVar[float] = 1.0
+    _require_positive_n: typing.ClassVar[bool] = True
 
 
 class HillRepressor(_AbstractHill1D):
@@ -173,8 +177,8 @@ class HillRepressor(_AbstractHill1D):
         ode_rate_fn: Calculate the Hill repressor ODE rate.
     """
 
-    _n_sign: float = -1.0
-    _require_positive_n: bool = True
+    _n_sign: typing.ClassVar[float] = -1.0
+    _require_positive_n: typing.ClassVar[bool] = True
 
 
 class HillSingleRegulator(_AbstractHill1D):
@@ -203,8 +207,8 @@ class HillSingleRegulator(_AbstractHill1D):
         ode_rate_fn: Calculate the Hill ODE rate.
     """
 
-    _n_sign: float = 1.0
-    _require_positive_n: bool = False
+    _n_sign: typing.ClassVar[float] = 1.0
+    _require_positive_n: typing.ClassVar[bool] = False
 
     def __init__(
         self,

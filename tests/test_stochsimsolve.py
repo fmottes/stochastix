@@ -586,7 +586,11 @@ def test_systems_mean_field_and_missing_T():
 
 def test_time_overflow_robust_to_fp_precision():
     """Verify FP rounding within a few ULPs of T does not falsely flag time_overflow."""
-    from stochastix.solvers import AbstractStochasticSolver, SimulationStep
+    from stochastix.solvers import (
+        AbstractStochasticSolver,
+        DirectMethod,
+        SimulationStep,
+    )
 
     class _FixedStepSolver(AbstractStochasticSolver):
         dt_val: float
@@ -633,3 +637,82 @@ def test_time_overflow_robust_to_fp_precision():
     for fn in (stochsimsolve, faststochsimsolve):
         res_early = fn(key, net, x0, T=T, max_steps=10, solver=solver_early)
         assert bool(res_early.time_overflow) is True
+
+    # Large t0 with small (T - t0) must not suppress genuine time_overflow
+    for fn in (stochsimsolve, faststochsimsolve):
+        res_large_t0 = fn(
+            key,
+            net,
+            x0,
+            t0=1e6,
+            T=1e6 + 1.0,
+            max_steps=1,
+            solver=_FixedStepSolver(0.01),
+        )
+        assert bool(res_large_t0.time_overflow) is True
+
+    # Infinite horizon T=inf must not produce NaN under debug_nans
+    net_abs = ReactionNetwork([Reaction('A -> 0', MassAction(k=1.0))])
+    with jax.debug_nans(True):
+        for fn in (stochsimsolve, faststochsimsolve):
+            res_inf_overflow = fn(
+                key, net, x0, T=jnp.inf, max_steps=5, solver=DirectMethod()
+            )
+            assert bool(res_inf_overflow.time_overflow) is True
+
+            res_inf_abs = fn(
+                key,
+                net_abs,
+                jnp.array([1.0]),
+                T=jnp.inf,
+                max_steps=5,
+                solver=DirectMethod(),
+            )
+            assert bool(res_inf_abs.time_overflow) is False
+
+
+def test_review_edge_cases_scalar_state_stgs_scale_grad_and_tau_leaping():
+    """Verify scalar multi-species rejection, STGS logits_scale grad, and unjitted TauLeaping."""
+    from stochastix.solvers import DifferentiableDirect, DifferentiableFirstReaction
+
+    with pytest.raises(ValueError, match='exactly 1 species'):
+        pytree_to_state(jnp.array(1.0), ('A', 'B'))
+
+    # STGS gradient w.r.t. logits_scale must stay finite when one reaction has a_i == 0
+    net = ReactionNetwork(
+        [
+            Reaction('0 -> A', MassAction(k=1.0)),
+            Reaction('A -> 0', MassAction(k=1.0)),
+        ]
+    )
+    x = jnp.array([0.0])
+    a = net.propensity_fn(x, 0.0)  # [1.0, 0.0]
+    key = jax.random.PRNGKey(0)
+
+    for solver_cls, exact_fwd in (
+        (DifferentiableDirect, True),
+        (DifferentiableDirect, False),
+        (DifferentiableFirstReaction, True),
+    ):
+
+        def step_sum(scale, cls=solver_cls, ef=exact_fwd):
+            solver = cls(logits_scale=scale, exact_fwd=ef, reaction_grad='stgs')
+            step_res, _ = solver.step(net, jnp.array(0.0), x, a, None, key=key)
+            return jnp.sum(step_res.x_new)
+
+        g_scale = jax.grad(step_sum)(jnp.array(1.0))
+        assert jnp.isfinite(g_scale)
+
+    # Unjitted TauLeaping.step with zero propensities must not trigger NaN under debug_nans
+    net_zero = ReactionNetwork([Reaction('A -> 0', MassAction(k=1.0))])
+    with jax.debug_nans(True):
+        step_res, _ = TauLeaping().step(
+            net_zero,
+            jnp.array(0.0),
+            jnp.array([0.0]),
+            jnp.array([0.0]),
+            None,
+            key=key,
+        )
+        assert jnp.isinf(step_res.dt)
+        assert jnp.all(jnp.isfinite(step_res.x_new))

@@ -94,7 +94,7 @@ You can also vmap over parameterized networks or initial states; match `in_axes`
 
 ## Working with SimulationResults
 
-- `clean()`: remove padded (unused) steps for exact-solver trajectories when `save_trajectory=True`. Not supported in `jit` and not supported on batched results (index first, e.g. `results[i].clean()`).
+- `clean()`: remove trailing zero-duration padded steps for both exact and approximate solver trajectories when `save_trajectory=True` (preserving time-advancing zero-reaction steps and controller triggers). Not supported in `jit` and not supported on batched results (index first, e.g. `results[i].clean()`).
 - `interpolate(t_interp)`: piecewise-constant interpolation onto a regular grid.
 - Batched results support indexing: `res_i = results[i]`.
 

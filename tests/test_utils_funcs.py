@@ -232,6 +232,17 @@ def test_gradspsa_and_gradfd_on_equinox_model_and_non_key_args():
     assert np.isclose(float(g_empty['a'][0]), 6.0, rtol=1e-3)
     assert g_empty['empty'].shape == (0,)
 
+    # Batched typed PRNG key array as first positional arg must not be treated as a single key
+    batched_keys = jax.random.split(jax.random.key(0), 4)
+
+    def objective_with_keys(params, keys):
+        return jnp.sum(params) * keys.shape[0]
+
+    g_keys = grad.gradspsa(objective_with_keys, epsilon=1e-3, num_samples=4)(
+        jnp.array([2.0]), batched_keys, key=jax.random.key(1)
+    )
+    assert np.isclose(float(g_keys[0]), 4.0, rtol=1e-3)
+
 
 def test_reinforce_loss_rejects_mismatched_advantage_shapes():
     import pytest

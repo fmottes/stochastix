@@ -74,8 +74,13 @@ def pytree_to_state(tree: typing.Any, species: tuple[str, ...]) -> jax.Array:
         tree, '_fields'
     ):
         arr = jnp.asarray(tree, dtype=dtype)
-        if arr.ndim == 0 and len(species) == 1:
-            return arr.reshape(1)
+        if arr.ndim == 0:
+            if len(species) == 1:
+                return arr.reshape(1)
+            raise ValueError(
+                'If tree is a scalar, the network must have exactly 1 species. '
+                f'Got scalar for {len(species)} species.'
+            )
         if arr.ndim == 1 and arr.shape[0] != len(species):
             raise ValueError(
                 'If tree is an iterable, its length must match the number of species. '

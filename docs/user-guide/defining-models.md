@@ -125,7 +125,7 @@ total_logp = log_terms.sum()
 
 **Other features:**
 - Named access to reactions: if a reaction has `name="binding"`, access it as `network.binding`.
-- Structural matrices are stored as species×reactions lists: `reactant_matrix`, `product_matrix`, and `stoichiometry_matrix`.
+- Structural matrices are stored as read-only species×reactions arrays (convertible via `jnp.asarray`/`np.asarray`): `reactant_matrix`, `product_matrix`, and `stoichiometry_matrix`.
 - Units and volume: rate parameters for concentration-based kinetics (e.g., Hill, Michaelis–Menten) are in concentration/time; conversion to molecules/time uses `network.volume` internally for both stochastic propensities and ODE rates.
 
 

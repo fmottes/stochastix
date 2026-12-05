@@ -22,9 +22,16 @@ _DEFAULT_STOCHASTIC_SOLVER = DifferentiableDirect()
 
 def _time_horizon_tol(t0: jax.Array, T: jax.Array) -> jax.Array:
     """Return floating-point tolerance for horizon comparisons near T."""
+    finite_T = jnp.isfinite(T)
+    safe_T = jnp.where(finite_T, T, t0)
+    span = jnp.abs(safe_T - t0)
     eps = jnp.finfo(T.dtype).eps
-    scale = jnp.maximum(jnp.abs(T), jnp.abs(T - t0))
-    return jnp.asarray(16.0, dtype=T.dtype) * eps * scale
+    scale = jnp.maximum(jnp.abs(safe_T), span)
+    tol = jnp.minimum(
+        jnp.asarray(16.0, dtype=T.dtype) * eps * scale,
+        jnp.asarray(0.01, dtype=T.dtype) * span,
+    )
+    return jnp.where(finite_T, tol, jnp.asarray(0.0, dtype=T.dtype))
 
 
 def _clamp_step_to_horizon(

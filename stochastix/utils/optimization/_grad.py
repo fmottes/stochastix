@@ -19,7 +19,7 @@ def _is_prng_key(x: Any) -> bool:
     if not is_array(x):
         return False
     return bool(
-        jnp.issubdtype(x.dtype, jax.dtypes.prng_key)
+        (jnp.issubdtype(x.dtype, jax.dtypes.prng_key) and x.shape == ())
         or (x.dtype == jnp.uint32 and x.shape == (2,))
     )
 

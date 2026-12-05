@@ -446,3 +446,62 @@ def test_batched_scalar_interpolate_grad_preserves_shape_and_per_trajectory_grad
         expected_rows.append(eqx.filter_grad(single_loss)(t_batch[i]))
     expected = jnp.stack(expected_rows, axis=0)
     np.testing.assert_allclose(g_eager, expected, rtol=1e-5, atol=1e-6)
+
+
+def test_interpolate_integer_t_interp_and_vmapped_observations_under_grad():
+    """Verify integer t_interp and jit(vmap) over t_interp/scale work under grad."""
+    base = _trajectory()
+
+    def loss_at_obs(times, obs):
+        res = eqx.tree_at(lambda r: r.t, base, times)
+        return jnp.sum(res.interpolate(obs, time_kernel_bw='adaptive').x)
+
+    # Integer t_interp must not pass a float0 tangent into custom_jvp
+    g_int = eqx.filter_grad(loss_at_obs)(base.t, jnp.array([1, 2], dtype=jnp.int32))
+    g_flt = eqx.filter_grad(loss_at_obs)(base.t, jnp.array([1.0, 2.0]))
+    np.testing.assert_allclose(g_int, g_flt, rtol=1e-6, atol=1e-7)
+
+    # Vmapping over t_interp under jit + grad must keep primal/tangent batch axes aligned
+    obs_batch = jnp.array([[0.4, 1.2], [0.8, 1.6], [1.1, 2.0]])
+
+    @eqx.filter_jit
+    def vmapped_obs_grads(times, obs_b):
+        return eqx.filter_vmap(eqx.filter_grad(loss_at_obs), in_axes=(None, 0))(
+            times, obs_b
+        )
+
+    g_batch = vmapped_obs_grads(base.t, obs_batch)
+    assert g_batch.shape == (3, base.t.shape[0])
+    for i in range(3):
+        expected_i = eqx.filter_grad(loss_at_obs)(base.t, obs_batch[i])
+        np.testing.assert_allclose(g_batch[i], expected_i, rtol=1e-5, atol=1e-6)
+
+    # Vmapping over bandwidth scale under jit + grad must also align batch axes
+    bws = jnp.array([0.2, 0.5, 1.0])
+
+    @eqx.filter_jit
+    def vmapped_bw_grads(times, bw_b):
+        def loss_bw(t_in, bw):
+            res = eqx.tree_at(lambda r: r.t, base, t_in)
+            return jnp.sum(res.interpolate(jnp.array([0.8, 1.5]), time_kernel_bw=bw).x)
+
+        return eqx.filter_vmap(eqx.filter_grad(loss_bw), in_axes=(None, 0))(times, bw_b)
+
+    g_bw = vmapped_bw_grads(base.t, bws)
+    assert g_bw.shape == (3, base.t.shape[0])
+    assert jnp.all(jnp.isfinite(g_bw))
+
+
+def test_clean_preserves_zero_dt_timer_trigger():
+    """Verify clean() keeps zero-duration Timer triggers (-2) while dropping -1 padding."""
+    res = stx.SimulationResults(
+        x=jnp.array([[0.0], [10.0], [11.0], [11.0], [11.0]]),
+        t=jnp.array([0.0, 0.0, 1.0, 2.0, 2.0]),
+        propensities=jnp.array([[1.0], [1.0], [0.0], [0.0]]),
+        reactions=jnp.array([-2, 0, -1, -1]),
+        species=('A',),
+    )
+    cleaned = res.clean()
+    np.testing.assert_array_equal(cleaned.reactions, jnp.array([-2, 0, -1]))
+    np.testing.assert_allclose(cleaned.t, jnp.array([0.0, 0.0, 1.0, 2.0]))
+    np.testing.assert_allclose(cleaned.x[:, 0], jnp.array([0.0, 10.0, 11.0, 11.0]))

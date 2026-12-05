@@ -67,23 +67,35 @@ def _time_kernel_parameters(results, bandwidth):
 def _zero_correction_tree(
     times: jax.Array,
     valid: jax.Array,
+    scale: jax.Array,
     increments: typing.Any,
     observations: jax.Array,
 ):
-    """Build exact-zero corrections anchored to `times` so vmap+jit+JVP align."""
-    out_dtype_base = jnp.result_type(times, observations)
-    # Depend on `times` via a masked zero so vmap gives primal_out the same batch
-    # axis as tangent_out when wrapped in jit (prevents duplicate batch dims).
-    zero_anchor = jnp.sum(jnp.where(valid, times, 0.0)) * jnp.asarray(
-        0.0, dtype=out_dtype_base
-    )
+    """Build exact-zero corrections anchored to all primal inputs for vmap+jit+JVP."""
+    out_dtype_base = jnp.result_type(times, observations, scale)
+    zero = jnp.asarray(0.0, dtype=out_dtype_base)
+    # Depend on times, scale, observations, and increments via masked finite zeros
+    # so vmap over any input gives primal_out and tangent_out matching batch axes
+    # when wrapped in jit.
+    safe_times = jnp.where(valid, times, 0.0)
+    safe_obs = jnp.where(jnp.isfinite(observations), observations, 0.0)
+    safe_scale = jnp.where(jnp.isfinite(scale), scale, 0.0)
+    zero_anchor = (
+        jnp.sum(safe_times).astype(out_dtype_base)
+        + jnp.sum(safe_obs).astype(out_dtype_base)
+        + jnp.sum(safe_scale).astype(out_dtype_base)
+    ) * zero
 
     def _zero_leaf(dx):
         if dx is None:
             return None
         dtype = jnp.result_type(dx.dtype, out_dtype_base)
+        safe_dx = jnp.where(jnp.isfinite(dx), dx, 0.0)
+        leaf_zero = zero_anchor.astype(dtype) + jnp.sum(safe_dx).astype(
+            dtype
+        ) * jnp.asarray(0.0, dtype=dtype)
         return jnp.broadcast_to(
-            zero_anchor.astype(dtype),
+            leaf_zero,
             (observations.shape[0],) + dx.shape[1:],
         )
 
@@ -100,7 +112,7 @@ def _time_kernel_corrections_impl(
     adaptive: bool,
 ):
     """Return zero forward; inject time-kernel tangent/cotangent in AD."""
-    return _zero_correction_tree(times, valid, increments, observations)
+    return _zero_correction_tree(times, valid, scale, increments, observations)
 
 
 @_time_kernel_corrections_impl.defjvp
@@ -108,7 +120,7 @@ def _time_kernel_corrections_jvp(adaptive: bool, primals, tangents):
     times, valid, scale, increments, observations = primals
     d_times, _d_valid, _d_scale, _d_increments, d_observations = tangents
 
-    primal_out = _zero_correction_tree(times, valid, increments, observations)
+    primal_out = _zero_correction_tree(times, valid, scale, increments, observations)
 
     def _tangent_for_obs(obs_pair):
         observation, d_observation = obs_pair
@@ -284,23 +296,25 @@ class SimulationResults(eqx.Module):
         """Cleans simulation results by removing padded, unused steps.
 
         Note:
-            Does not work with batched simulations or initial/final only mode
-            (when x has shape (2, ...)).
+            Does not work with batched simulations. If reaction history is not
+            present (e.g., initial/final only mode), a warning is emitted and
+            the original object is returned unchanged.
 
         Stochastic simulations pre-allocate arrays of a fixed size for JIT
         compilation. This function removes the trailing steps that were allocated
         but not used because the simulation terminated early (e.g., reached the
         final time or ran out of reactants).
 
-        Time-advancing steps are preserved even when no reaction occurs; only trailing
-        zero-duration padding is removed. Exact results may therefore end with `-1`,
-        and approximate results may retain zero-count steps.
+        Time-advancing steps and controller interventions (e.g., `Timer` events
+        encoded as `-2`) are preserved even when no reaction occurs; only trailing
+        zero-duration padding (`-1`) is removed. Exact results may therefore end
+        with `-1`, and approximate results may retain zero-count steps.
 
         Returns:
             SimulationResults: A new container with only the valid steps of the simulation trajectory.
 
         Raises:
-            NotImplementedError: If called on batched simulation results or initial/final only mode.
+            NotImplementedError: If called on batched simulation results.
         """
         if self.reactions is None:
             warnings.warn(
@@ -321,9 +335,10 @@ class SimulationResults(eqx.Module):
 
         # Handle both exact solvers (1D reactions) and approximate solvers (2D reactions)
         if self.reactions.ndim == 1:
-            # A negative index denotes either the censored terminal interval or padding.
-            # The former advances time; the latter does not.
-            mask = (self.reactions >= 0) | (dt > 0)
+            # `-1` denotes either the censored terminal interval or padding;
+            # the former advances time, the latter does not. Controller sentinels
+            # (such as Timer's `-2`) are preserved even at zero dt.
+            mask = (self.reactions != -1) | (dt > 0)
         else:
             # Approximate solvers store non-negative reaction counts, so padding cannot
             # be identified by sign. Preserve both time-advancing zero-reaction leaps
@@ -421,12 +436,16 @@ class SimulationResults(eqx.Module):
 
                 increments = jtu.tree_map(_increments, results.x)
 
+                observations = jnp.asarray(
+                    jnp.atleast_1d(t_interp),
+                    dtype=jnp.result_type(t_interp, results.t, float),
+                )
                 corrections = _time_kernel_corrections(
                     times,
                     valid,
                     scale,
                     increments,
-                    jnp.atleast_1d(t_interp),
+                    observations,
                     isinstance(time_kernel_bw, str),
                 )
 

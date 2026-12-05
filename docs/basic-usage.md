@@ -89,15 +89,16 @@ ssa_results = stx.stochsimsolve(subkey, network, x0, T=T)
 
 For JIT compilation the total number of steps must be pre-specified via `max_steps`. If a simulation stops because it hits `max_steps` before reaching `T`, `ssa_results.time_overflow` will be `True`. In that case, increase `max_steps` and rerun.
 
-Once the simulation the total simulation time is reached, the simulation will just do nothing for the remainig number of steps and the results will be padded with the final state. Increasing `max_steps` too much can impact performance since more memory is allocated for the simulation.
+Once the total simulation time is reached, the simulation will just do nothing for the remaining number of steps and the results will be padded with the final state. Increasing `max_steps` too much can impact performance since more memory is allocated for the simulation.
 
 
 
 ## 4. Choosing a solver
 
-`stochastix` provides multiple solvers. You can pass a solver to `stochsimsolve` via the `solver` argument. `DirectMethod` is used by default.
+`stochastix` provides multiple solvers. You can pass a solver to `stochsimsolve` via the `solver` argument. `DifferentiableDirect` is used by default (exact forward pass with ReinMax gradients).
 
-- Exact (event-by-event): `DirectMethod()` (default), `FirstReactionMethod()`
+- Differentiable (exact forward pass): `DifferentiableDirect()` (default), `DifferentiableFirstReaction()`
+- Exact (event-by-event): `DirectMethod()`, `FirstReactionMethod()`
 - Approximate: `TauLeaping(epsilon=0.03)`
 
 ```python

@@ -10,8 +10,8 @@ In practice, they are high-level convenience wrappers for running simulations wi
 A whole simulation can be now carried out with a simple function call:
 
 ```python
-model = stochastix.StochasticModel(network, solver, T=10.0)
-result = model(x0)
+model = stochastix.StochasticModel(network, solver=solver, T=10.0)
+result = model(key, x0)
 ```
 
 
@@ -26,7 +26,7 @@ class System(equinox.Module):
 
     def __init__(self, network: ReactionNetwork, solver: Solver): ...
 
-    def __call__(self, x0: Array, T: float, **kwargs) -> Array: ...
+    def __call__(self, key: Array | None, x0: Array, **kwargs) -> SimulationResults: ...
 ```
 
 For more complex use cases, you can fall back to the standard solution API or easily create your own custom system by appropriately subclassing `equinox.Module`.

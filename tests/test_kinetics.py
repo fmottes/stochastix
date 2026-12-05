@@ -896,3 +896,65 @@ def test_mm_zero_km_and_mlp_wildcard_binding():
     sub = net[0:1]
     assert sub[0].kinetics._input_species_idx == (0, 1, 2)
     assert jnp.isfinite(sub.propensity_fn(jnp.array([1.0, 2.0, 3.0]), 0.0)).all()
+
+
+def test_hill_zero_K_finite_values_and_grads_and_classvars():
+    """Verify K=0 produces exact finite values and finite grads under debug_nans."""
+    import dataclasses
+
+    act_fields = {f.name for f in dataclasses.fields(HillActivator('X', v=1.0, K=1.0))}
+    assert '_n_sign' not in act_fields
+    assert '_require_positive_n' not in act_fields
+
+    def eval_1d(cls, x_val, k_val, n_val):
+        kin = cls('X', v=10.0, K=k_val, n=n_val, _regulator_idx=0)
+        return kin.propensity_fn(jnp.array([x_val]), None)
+
+    with jax.debug_nans(True):
+        for cls, expected_x10_k0 in (
+            (HillActivator, 10.0),
+            (HillRepressor, 0.0),
+            (HillSingleRegulator, 10.0),
+        ):
+            for x_v in (10.0, 0.0):
+                val, grads = jax.value_and_grad(eval_1d, argnums=(1, 2, 3))(
+                    cls, jnp.array(x_v), jnp.array(0.0), jnp.array(2.0)
+                )
+                assert jnp.isfinite(val)
+                assert all(jnp.isfinite(g) for g in grads)
+            assert np.isclose(
+                float(eval_1d(cls, jnp.array(10.0), jnp.array(0.0), jnp.array(2.0))),
+                expected_x10_k0,
+            )
+
+        # 2D Hill including competitive HillAR with Ka=0 and Kr=0 (no inf - inf NaN)
+        def eval_ar(x_a, x_r, ka, kr, na, nr, logic, comp):
+            kin = HillAR(
+                'A',
+                'R',
+                v=10.0,
+                Ka=ka,
+                Kr=kr,
+                na=na,
+                nr=nr,
+                logic=logic,
+                competitive_binding=comp,
+                _activator_idx=0,
+                _repressor_idx=1,
+            )
+            return kin.propensity_fn(jnp.array([x_a, x_r]), None)
+
+        for logic in ('and', 'or'):
+            for comp in (False, True):
+                val, grads = jax.value_and_grad(eval_ar, argnums=(0, 1, 2, 3, 4, 5))(
+                    jnp.array(10.0),
+                    jnp.array(10.0),
+                    jnp.array(0.0),
+                    jnp.array(0.0),
+                    jnp.array(2.0),
+                    jnp.array(2.0),
+                    logic,
+                    comp,
+                )
+                assert jnp.isfinite(val)
+                assert all(jnp.isfinite(g) for g in grads)

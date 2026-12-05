@@ -38,27 +38,39 @@ def _check_params(v, transform_v, v0, transform_v0, K, transform_K, n, transform
 
 
 def _safe_log_powers(
-    x: jax.Array, y: jax.Array, n1: jax.Array | float, n2: jax.Array | float
+    x_num: jax.Array,
+    x_den: jax.Array | float,
+    y_num: jax.Array,
+    y_den: jax.Array | float,
+    n1: jax.Array | float,
+    n2: jax.Array | float,
 ):
-    """Compute finite log(x^n1), log(y^n2) along with positivity masks."""
-    dtype = jnp.result_type(x, y, n1, n2, float)
-    x_f = jnp.asarray(x, dtype=dtype)
-    y_f = jnp.asarray(y, dtype=dtype)
+    """Compute finite log((x_num / x_den)^n1), log((y_num / y_den)^n2) and positivity masks."""
+    dtype = jnp.result_type(x_num, x_den, y_num, y_den, n1, n2, float)
+    x_f = jnp.asarray(x_num, dtype=dtype)
+    kx_f = jnp.asarray(x_den, dtype=dtype)
+    y_f = jnp.asarray(y_num, dtype=dtype)
+    ky_f = jnp.asarray(y_den, dtype=dtype)
     n1_f = jnp.asarray(n1, dtype=dtype)
     n2_f = jnp.asarray(n2, dtype=dtype)
 
     tiny = jnp.finfo(dtype).tiny
+    one = jnp.asarray(1.0, dtype=dtype)
     pos_x = x_f > 0
     pos_y = y_f > 0
-    lx = n1_f * jnp.log(jnp.where(pos_x, jnp.maximum(x_f, tiny), 1.0))
-    ly = n2_f * jnp.log(jnp.where(pos_y, jnp.maximum(y_f, tiny), 1.0))
+    safe_x = jnp.where(pos_x, x_f, one)
+    safe_y = jnp.where(pos_y, y_f, one)
+    # Clamp K <= 0 to `tiny` in log-space rather than forming X / tiny, which
+    # overflows to inf and produces NaN gradients (or inf - inf in competitive AR).
+    safe_kx = jnp.where(kx_f > 0, kx_f, tiny)
+    safe_ky = jnp.where(ky_f > 0, ky_f, tiny)
+    lx = n1_f * (jnp.log(safe_x) - jnp.log(safe_kx))
+    ly = n2_f * (jnp.log(safe_y) - jnp.log(safe_ky))
     return pos_x, pos_y, lx, ly
 
 
-def _hill_aa_fn(x, y, n1, n2, logic, competitive_binding):
+def _hill_aa_fn(pos_x, pos_y, lx, ly, logic, competitive_binding):
     """Dimensionless production rate for two activators."""
-    pos_x, pos_y, lx, ly = _safe_log_powers(x, y, n1, n2)
-
     if logic == 'and':
         # P(A1 bound AND A2 bound) = P(A1 bound) * P(A2 bound)
         p1 = jnp.where(pos_x, nn.sigmoid(lx), 0.0)
@@ -84,10 +96,8 @@ def _hill_aa_fn(x, y, n1, n2, logic, competitive_binding):
     return p1 + p1_unbound * p2
 
 
-def _hill_rr_fn(x, y, n1, n2, logic, competitive_binding):
+def _hill_rr_fn(pos_x, pos_y, lx, ly, logic, competitive_binding):
     """Dimensionless production rate for two repressors."""
-    pos_x, pos_y, lx, ly = _safe_log_powers(x, y, n1, n2)
-
     if logic == 'and':
         # P(R1 unbound AND R2 unbound)
         if competitive_binding:
@@ -114,10 +124,8 @@ def _hill_rr_fn(x, y, n1, n2, logic, competitive_binding):
     return p1_unbound + p1_bound * p2_unbound
 
 
-def _hill_ar_fn(x, y, n1, n2, logic, competitive_binding):
+def _hill_ar_fn(pos_x, pos_y, lx, ly, logic, competitive_binding):
     """Dimensionless production rate for one activator and one repressor."""
-    pos_x, pos_y, lx, ly = _safe_log_powers(x, y, n1, n2)
-
     if logic == 'and':
         # P(A bound AND R unbound)
         if competitive_binding:
@@ -148,13 +156,8 @@ def _hill_ar_fn(x, y, n1, n2, logic, competitive_binding):
 def _eval_hill_2d_conc(
     X1_conc, X2_conc, v, v0, K1, K2, n1, n2, hill_fn, logic, competitive_binding
 ):
-    dtype = jnp.result_type(X1_conc, X2_conc, K1, K2, float)
-    tiny = jnp.finfo(dtype).tiny
-    safe_K1 = jnp.maximum(jnp.asarray(K1, dtype=dtype), tiny)
-    safe_K2 = jnp.maximum(jnp.asarray(K2, dtype=dtype), tiny)
-    prop = hill_fn(
-        X1_conc / safe_K1, X2_conc / safe_K2, n1, n2, logic, competitive_binding
-    )
+    pos_x, pos_y, lx, ly = _safe_log_powers(X1_conc, K1, X2_conc, K2, n1, n2)
+    prop = hill_fn(pos_x, pos_y, lx, ly, logic, competitive_binding)
     return v0 + v * prop
 
 

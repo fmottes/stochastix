@@ -362,7 +362,18 @@ def test_reaction_parser_rejects_malformed_terms_and_formats_fractional_stoich()
     """Verify parser rejects trailing junk/multiple arrows and formatting keeps fractions."""
     import pytest
 
-    for bad in ('A-B -> C', '2A foo -> B!', 'A -> B -> C', 'A <- B -> C', '.A -> B'):
+    for bad in (
+        'A-B -> C',
+        '2A foo -> B!',
+        'A -> B -> C',
+        'A <- B -> C',
+        '.A -> B',
+        '0 A -> B',
+        '0.0 A -> B',
+        'A + -> B',
+        '+ A -> B',
+        'A -> B + ',
+    ):
         with pytest.raises(ValueError):
             Reaction(bad, MassAction(1.0))
 
