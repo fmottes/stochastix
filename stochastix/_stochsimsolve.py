@@ -20,6 +20,13 @@ if typing.TYPE_CHECKING:
 _DEFAULT_STOCHASTIC_SOLVER = DifferentiableDirect()
 
 
+def _time_horizon_tol(t0: jax.Array, T: jax.Array) -> jax.Array:
+    """Return floating-point tolerance for horizon comparisons near T."""
+    eps = jnp.finfo(T.dtype).eps
+    scale = jnp.maximum(jnp.abs(T), jnp.abs(T - t0))
+    return jnp.asarray(16.0, dtype=T.dtype) * eps * scale
+
+
 def _clamp_step_to_horizon(
     t: jax.Array,
     x: jax.Array,
@@ -250,6 +257,7 @@ def stochsimsolve(
     key_loop, t0, x_init, a_init, solver_state0, controller_state, reaction_null = (
         _initialize_simulation(key, network, solver, controller, x0, t0)
     )
+    T_arr = jnp.asarray(T, dtype=t0.dtype)
     a_zeros = jnp.zeros_like(a_init)
 
     #########################################################
@@ -268,7 +276,7 @@ def stochsimsolve(
                 network,
                 solver,
                 controller,
-                T,
+                T_arr,
                 t,
                 x,
                 controller_state,
@@ -301,9 +309,11 @@ def stochsimsolve(
     # Extract final state from carry
     t_final, x_final, _controller_state_final, _solver_state_final, _ = final_carry
 
-    # Check overflow using propensities at the actual final state (x_final, t_final)
+    # Check overflow using propensities at the actual final state (x_final, t_final),
+    # with an ULP-scaled tolerance so FP rounding near T does not trigger false positives.
     a_final = solver.propensities(network, x_final, t_final)
-    time_overflow = jnp.logical_and(t_final < T, a_final.sum() > 0)
+    reached_horizon = t_final >= T_arr - _time_horizon_tol(t0, T_arr)
+    time_overflow = jnp.logical_and(~reached_horizon, a_final.sum() > 0)
 
     if save_trajectory:
         # Mode: Full trajectory
@@ -412,6 +422,7 @@ def faststochsimsolve(
     key_loop, t0, x_init, a_init, solver_state0, controller_state, reaction_null = (
         _initialize_simulation(key, network, solver, controller, x0, t0)
     )
+    T_arr = jnp.asarray(T, dtype=t0.dtype)
     a_zeros = jnp.zeros_like(a_init)
 
     #########################################################
@@ -420,9 +431,11 @@ def faststochsimsolve(
     def _cond(carry):
         t, _x, a, _controller_state, _solver_state, step_count, _key_current = carry
         if controller is not None:
-            return jnp.logical_and(t < T, step_count < max_steps)
+            return jnp.logical_and(t < T_arr, step_count < max_steps)
         a0 = jnp.sum(a)
-        return jnp.logical_and(jnp.logical_and(t < T, a0 > 0), step_count < max_steps)
+        return jnp.logical_and(
+            jnp.logical_and(t < T_arr, a0 > 0), step_count < max_steps
+        )
 
     def _body(carry):
         t, x, a, controller_state, solver_state, step_count, key_current = carry
@@ -457,7 +470,7 @@ def faststochsimsolve(
             new_controller_state = controller_state
 
         new_t, new_x, _ = _clamp_step_to_horizon(
-            t, x, T, step_result, reaction_null, a_zeros
+            t, x, T_arr, step_result, reaction_null, a_zeros
         )
         new_a = solver.propensities(network, new_x, new_t)
 
@@ -493,8 +506,9 @@ def faststochsimsolve(
     else:
         a_stack = None
 
+    reached_horizon = t_final >= T_arr - _time_horizon_tol(t0, T_arr)
     time_overflow = jnp.logical_and(
-        t_final < T,
+        ~reached_horizon,
         jnp.logical_and(a_final.sum() > 0, step_count_final >= max_steps),
     )
 

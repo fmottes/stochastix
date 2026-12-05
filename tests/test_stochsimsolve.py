@@ -582,3 +582,54 @@ def test_systems_mean_field_and_missing_T():
     mf_fixed = MeanFieldModel(net, T=1.0, saveat_steps=5)
     sol2 = mf_fixed(None, jnp.array([10.0, 0.0]), T=4.0)
     assert jnp.isclose(sol2.t[-1], 4.0)
+
+
+def test_time_overflow_robust_to_fp_precision():
+    """Verify FP rounding within a few ULPs of T does not falsely flag time_overflow."""
+    from stochastix.solvers import AbstractStochasticSolver, SimulationStep
+
+    class _FixedStepSolver(AbstractStochasticSolver):
+        dt_val: float
+
+        def __init__(self, dt_val: float):
+            super().__init__(is_exact_solver=True, is_pathwise_differentiable=False)
+            self.dt_val = dt_val
+
+        def propensities(self, network, x, t):
+            return network.propensity_fn(x, t)
+
+        def _delta_x(self, stoichiometry_matrix, reaction_idx):
+            return jnp.asarray(stoichiometry_matrix)[:, reaction_idx]
+
+        def step(self, network, t, x, a, state, *, key):
+            r = jnp.array(0, dtype=jnp.int32)
+            x_new = x + self._delta_x(network.stoichiometry_matrix, r)
+            return (
+                SimulationStep(
+                    x_new=x_new,
+                    dt=jnp.asarray(self.dt_val, dtype=t.dtype),
+                    reaction_idx=r,
+                    propensities=a,
+                ),
+                None,
+            )
+
+    net = ReactionNetwork([Reaction('0 -> A', MassAction(k=1.0))])
+    x0 = jnp.array([0.0])
+    key = jax.random.PRNGKey(0)
+
+    # 10 steps of 0.1 in float32 lands ~1-2 ULPs short of 1.0 (or just below 1.0)
+    T = 1.0
+    eps = float(jnp.finfo(jnp.result_type(float)).eps)
+    near_T_step = (T - 2.0 * eps) / 10.0
+    solver_near = _FixedStepSolver(near_T_step)
+
+    for fn in (stochsimsolve, faststochsimsolve):
+        res_near = fn(key, net, x0, T=T, max_steps=10, solver=solver_near)
+        assert bool(res_near.time_overflow) is False
+
+    # Stopping genuinely early (t_final = 0.5 < 1.0) must still flag time_overflow=True
+    solver_early = _FixedStepSolver(0.05)
+    for fn in (stochsimsolve, faststochsimsolve):
+        res_early = fn(key, net, x0, T=T, max_steps=10, solver=solver_early)
+        assert bool(res_early.time_overflow) is True

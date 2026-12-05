@@ -211,7 +211,7 @@ def test_relaxed_differentiable_solvers_mask_zero_propensity(solver_class):
     propensities = jnp.array([0.0, jnp.finfo(jnp.float32).eps])
     x = jnp.zeros(network.n_species)
     key = jax.random.PRNGKey(2026)
-    solver = solver_class(exact_fwd=False)
+    solver = solver_class(exact_fwd=False, reaction_grad='stgs')
 
     def run_step(a):
         step_result, _ = solver.step(

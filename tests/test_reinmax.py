@@ -132,7 +132,9 @@ def test_reinmax_trajectory_matches_stgs_and_supports_time_kernel(
 
     log_rates = jnp.log(jnp.array([3.0, 0.8]))
     solver = solver_class(reaction_grad='reinmax', logits_scale=temperature)
-    expected = simulate(log_rates, solver_class(logits_scale=temperature))
+    expected = simulate(
+        log_rates, solver_class(reaction_grad='stgs', logits_scale=temperature)
+    )
     actual = simulate(log_rates, solver)
     for field in ('x', 't', 'reactions', 'propensities', 'time_overflow'):
         np.testing.assert_array_equal(getattr(actual, field), getattr(expected, field))
@@ -179,9 +181,13 @@ def test_invalid_reinmax_options(kwargs, message, solver_class):
 @pytest.mark.parametrize(
     'solver_class', [DifferentiableDirect, DifferentiableFirstReaction]
 )
-def test_stgs_remains_default_and_supports_relaxed_forward(solver_class):
-    assert solver_class().reaction_grad == 'stgs'
-    assert not solver_class(logits_scale=0.3, exact_fwd=False).is_exact_solver
+def test_reinmax_is_default_and_stgs_supports_relaxed_forward(solver_class):
+    assert solver_class().reaction_grad == 'reinmax'
+    with pytest.raises(ValueError, match='exact_fwd=True'):
+        solver_class(exact_fwd=False)
+    assert not solver_class(
+        logits_scale=0.3, exact_fwd=False, reaction_grad='stgs'
+    ).is_exact_solver
 
 
 def test_frm_reinmax_preserves_exact_exponential_race(network):

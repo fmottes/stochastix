@@ -24,10 +24,10 @@ _SOLVERS = [
     DirectMethod(),
     DGA(),
     DifferentiableDirect(),
-    DifferentiableDirect(reaction_grad='reinmax'),
+    DifferentiableDirect(reaction_grad='stgs'),
     FirstReactionMethod(),
     DifferentiableFirstReaction(),
-    DifferentiableFirstReaction(reaction_grad='reinmax'),
+    DifferentiableFirstReaction(reaction_grad='stgs'),
 ]
 
 
@@ -94,7 +94,16 @@ def test_nonzero_waiting_time_draws_are_unchanged(solver, use_x64):
         np.testing.assert_array_equal(after, before)
 
 
-@pytest.mark.parametrize('solver', [DirectMethod(), DGA(), DifferentiableDirect()])
+@pytest.mark.parametrize(
+    'solver',
+    [
+        DirectMethod(),
+        DGA(),
+        DifferentiableDirect(),
+        DifferentiableDirect(reaction_grad='stgs'),
+        DifferentiableFirstReaction(),
+    ],
+)
 def test_zero_total_propensity_has_zero_waiting_time_gradient(solver):
     def waiting_time(rate):
         return _step(solver, rate[None], jax.random.key(0)).dt
@@ -110,7 +119,7 @@ def test_zero_total_propensity_has_zero_waiting_time_gradient(solver):
     'solver',
     [
         FirstReactionMethod(),
-        DifferentiableFirstReaction(),
+        DifferentiableFirstReaction(reaction_grad='stgs'),
     ],
 )
 def test_disabled_candidate_has_zero_waiting_time_gradient(solver):
