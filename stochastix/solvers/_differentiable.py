@@ -60,6 +60,79 @@ def _reinmax(
     return jnp.where(has_finite, result, jnp.zeros_like(result))
 
 
+def _direct_soft_weights(
+    a: jax.Array,
+    gumbels: jax.Array,
+    r_hard: jax.Array,
+    scale: jax.Array,
+    reaction_grad: str,
+) -> jax.Array:
+    """Compute ReinMax or STGS reaction-choice weights for DifferentiableDirect."""
+    positive = a > 0
+    any_positive = jnp.any(positive)
+    safe_a = jnp.where(positive, a, jnp.ones_like(a))
+    logits = jnp.where(positive, jnp.log(safe_a), -jnp.inf)
+    if reaction_grad == 'reinmax':
+        sample = jax.nn.one_hot(r_hard, a.size, dtype=a.dtype)
+        return _reinmax(logits, sample, scale)
+    perturbed = logits + gumbels
+    safe_perturbed = jnp.where(positive, perturbed, 0.0)
+    scaled = jnp.where(positive, safe_perturbed / scale, -jnp.inf)
+    logits_scaled = jnp.where(any_positive, scaled, 0.0)
+    return jnp.where(
+        any_positive,
+        jax.nn.softmax(logits_scaled),
+        0.0,
+    )
+
+
+@functools.partial(jax.custom_jvp, nondiff_argnums=(5,))
+def _direct_straight_through_delta_x_and_weights(
+    a: jax.Array,
+    gumbels: jax.Array,
+    stoichiometry_matrix: jax.Array,
+    r_hard: jax.Array,
+    logits_scale: jax.Array,
+    reaction_grad: str,
+) -> tuple[jax.Array, jax.Array]:
+    """Exact state update and one-hot choice forward; single ReinMax/STGS JVP in AD."""
+    zero_anchor = jnp.asarray(0.0, dtype=a.dtype) * jnp.where(
+        jnp.isfinite(logits_scale), logits_scale, 0.0
+    )
+    any_positive = jnp.any(a > 0)
+    sample = jax.nn.one_hot(r_hard, a.size, dtype=a.dtype)
+    weights = jnp.where(any_positive, sample, jnp.zeros_like(sample)) + zero_anchor
+    delta_x = stoichiometry_matrix[:, r_hard] + zero_anchor
+    return delta_x, weights
+
+
+@_direct_straight_through_delta_x_and_weights.defjvp
+def _direct_straight_through_delta_x_and_weights_jvp(
+    reaction_grad: str, primals, tangents
+):
+    a, gumbels, stoichiometry_matrix, r_hard, logits_scale = primals
+    da, _, _, _, d_scale = tangents
+    zero_anchor = jnp.asarray(0.0, dtype=a.dtype) * jnp.where(
+        jnp.isfinite(logits_scale), logits_scale, 0.0
+    )
+    any_positive = jnp.any(a > 0)
+    sample = jax.nn.one_hot(r_hard, a.size, dtype=a.dtype)
+    primal_weights = (
+        jnp.where(any_positive, sample, jnp.zeros_like(sample)) + zero_anchor
+    )
+    primal_delta_x = stoichiometry_matrix[:, r_hard] + zero_anchor
+
+    _, tangent_weights = jax.jvp(
+        lambda a_val, scale: _direct_soft_weights(
+            a_val, gumbels, r_hard, scale, reaction_grad
+        ),
+        (a, logits_scale),
+        (da, d_scale),
+    )
+    tangent_delta_x = stoichiometry_matrix @ tangent_weights
+    return (primal_delta_x, primal_weights), (tangent_delta_x, tangent_weights)
+
+
 @functools.partial(jax.custom_jvp, nondiff_argnums=(5,))
 def _direct_straight_through_delta_x(
     a: jax.Array,
@@ -79,27 +152,14 @@ def _direct_straight_through_delta_x_jvp(reaction_grad: str, primals, tangents):
     da, _, _, _, d_scale = tangents
     primal_out = stoichiometry_matrix[:, r_hard]
 
-    def _soft_delta_x(a_val: jax.Array, scale: jax.Array) -> jax.Array:
-        positive = a_val > 0
-        any_positive = jnp.any(positive)
-        safe_a = jnp.where(positive, a_val, jnp.ones_like(a_val))
-        logits = jnp.where(positive, jnp.log(safe_a), -jnp.inf)
-        if reaction_grad == 'reinmax':
-            sample = jax.nn.one_hot(r_hard, a_val.size, dtype=a_val.dtype)
-            weights = _reinmax(logits, sample, scale)
-        else:
-            perturbed = logits + gumbels
-            safe_perturbed = jnp.where(positive, perturbed, 0.0)
-            scaled = jnp.where(positive, safe_perturbed / scale, -jnp.inf)
-            logits_scaled = jnp.where(any_positive, scaled, 0.0)
-            weights = jnp.where(
-                any_positive,
-                jax.nn.softmax(logits_scaled),
-                0.0,
-            )
-        return stoichiometry_matrix @ weights
-
-    _, tangent_out = jax.jvp(_soft_delta_x, (a, logits_scale), (da, d_scale))
+    _, tangent_out = jax.jvp(
+        lambda a_val, scale: (
+            stoichiometry_matrix
+            @ _direct_soft_weights(a_val, gumbels, r_hard, scale, reaction_grad)
+        ),
+        (a, logits_scale),
+        (da, d_scale),
+    )
     return primal_out, tangent_out
 
 
@@ -227,6 +287,17 @@ class DifferentiableDirect(AbstractStochasticSolver):
             Tuple containing the SimulationStep result and the new solver
             state (None for this stateless solver).
         """
+        step, state_out, _ = self._step_impl(
+            network, t, x, a, state, key=key, return_weights=False
+        )
+        return step, state_out
+
+    def _step_with_weights(self, network, t, x, a, state, *, key):
+        """Return the step and its straight-through reaction choice."""
+        return self._step_impl(network, t, x, a, state, key=key, return_weights=True)
+
+    def _step_impl(self, network, t, x, a, state, *, key, return_weights: bool):
+        """Shared implementation for `step` and `_step_with_weights`."""
         key_dt, key_gumbel = jax.random.split(key)
 
         stoichiometry_matrix = jnp.asarray(network.stoichiometry_matrix)
@@ -252,9 +323,15 @@ class DifferentiableDirect(AbstractStochasticSolver):
             # while preserving exact ReinMax / STGS JVP and VJP derivatives.
             reaction_idx = r_hard
             scale = jnp.asarray(self.logits_scale, dtype=a.dtype)
-            delta_x = _direct_straight_through_delta_x(
-                a, gumbels, stoichiometry_matrix, r_hard, scale, self.reaction_grad
-            )
+            if return_weights:
+                delta_x, saved_weights = _direct_straight_through_delta_x_and_weights(
+                    a, gumbels, stoichiometry_matrix, r_hard, scale, self.reaction_grad
+                )
+            else:
+                saved_weights = None
+                delta_x = _direct_straight_through_delta_x(
+                    a, gumbels, stoichiometry_matrix, r_hard, scale, self.reaction_grad
+                )
             x_new = x + delta_x
         else:
             # Soft forward pass (inexact)
@@ -269,6 +346,7 @@ class DifferentiableDirect(AbstractStochasticSolver):
             delta_x_soft = self._delta_x_soft(stoichiometry_matrix, reaction_weights)
             x_new = x + delta_x_soft
             reaction_idx = reaction_weights
+            saved_weights = None
 
         step_result = SimulationStep(
             x_new=x_new,
@@ -277,7 +355,7 @@ class DifferentiableDirect(AbstractStochasticSolver):
             propensities=a,
         )
 
-        return step_result, None
+        return step_result, None, saved_weights
 
 
 #####################################################################################
@@ -409,6 +487,11 @@ class DifferentiableFirstReaction(AbstractStochasticSolver):
             Tuple containing the SimulationStep result and the new solver
             state (None for this stateless solver).
         """
+        step, state_out, _ = self._step_with_weights(network, t, x, a, state, key=key)
+        return step, state_out
+
+    def _step_with_weights(self, network, t, x, a, state, *, key):
+        """Return the step and its straight-through reaction choice."""
         stoichiometry_matrix = jnp.asarray(network.stoichiometry_matrix)
 
         # Exclude uniform zero to keep candidate waiting-time derivatives finite.
@@ -456,6 +539,13 @@ class DifferentiableFirstReaction(AbstractStochasticSolver):
         if self.is_exact_solver:
             # Exact forward pass with straight-through estimator
             reaction_idx = r_hard
+            hard_weights = jax.nn.one_hot(r_hard, a.size, dtype=a.dtype)
+            saved_weights = jnp.where(
+                any_positive,
+                hard_weights
+                + (reaction_weights - jax.lax.stop_gradient(reaction_weights)),
+                0.0,
+            )
 
             # compute delta_x for the exact forward pass
             delta_x_hard = self._delta_x(stoichiometry_matrix, r_hard)
@@ -475,6 +565,7 @@ class DifferentiableFirstReaction(AbstractStochasticSolver):
             x_new = x + delta_x_soft
             dt = jnp.where(any_positive, dt_soft, jnp.inf)
             reaction_idx = reaction_weights
+            saved_weights = None
 
         step_result = SimulationStep(
             x_new=x_new,
@@ -482,7 +573,7 @@ class DifferentiableFirstReaction(AbstractStochasticSolver):
             reaction_idx=reaction_idx,
             propensities=a,
         )
-        return step_result, None
+        return step_result, None, saved_weights
 
 
 #####################################################################################

@@ -33,6 +33,7 @@ This is the API reference for `stochastix`. For usage examples and guides see [H
 **Analysis**
 
 *   [`stochastix.analysis`][analysis] : Analysis utilities (e.g. correlation functions, KDE, entropy, and mutual information).
+*   [`stochastix.analysis.thermo`][thermo] : Differentiable stochastic thermodynamics observables (entropy production, currents, affinities, and TUR bounds).
 
 ## Utilities
 
@@ -54,6 +55,7 @@ This is the API reference for `stochastix`. For usage examples and guides see [H
 [solvers]: solvers.md
 [controllers]: controllers.md
 [analysis]: analysis.md
+[thermo]: thermo.md
 [visualization]: utils/visualization.md
 [neural-networks]: utils/neural-networks.md
 [optimization]: utils/optimization.md

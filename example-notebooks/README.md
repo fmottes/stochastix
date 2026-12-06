@@ -6,6 +6,7 @@ Minimal table of contents and notes for running the notebooks in this folder.
 ## Forward simulations:
   - Simulation Examples: [simulation-examples.ipynb](simulation-examples.ipynb)
   - CME <> ODE <> SDE Conversion: [model-conversion.ipynb](model-conversion.ipynb)
+  - Stochastic Thermodynamics: [stochastic-thermodynamics-example.ipynb](stochastic-thermodynamics-example.ipynb)
 
 
 ## Optimization and inference:

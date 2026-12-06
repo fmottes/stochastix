@@ -3,65 +3,27 @@ hide:
   - toc
 ---
 
+`stochastix` is a [JAX](https://github.com/jax-ml/jax) and [Equinox](https://github.com/patrick-kidger/equinox) library for simulating and differentiating through stochastic chemical reaction networks (Gillespie SSA and variants). Models are composable Equinox PyTrees that work seamlessly with `jit`, `vmap`, `grad`, [Diffrax](https://github.com/patrick-kidger/diffrax), and Optax on CPU, GPU, and TPU.
 
-`stochastix` is a JAX-based library for stochastic simulation of chemical reaction networks.
-It provides a simple and flexible API for defining models, simulating them using the Gillespie algorithm (and its variants), and optimizing their parameters with modern gradient-based methods.
+## Features
 
-## Key features
-
-*   **JAX-powered**: Built on JAX and [Equinox](https://github.com/patrick-kidger/equinox). Models are PyTrees, enabling `jit`, `vmap`, `grad`, and GPU/TPU acceleration.
-*   **Flexible model definition**: Compose networks from `Reaction` and `ReactionNetwork` with built-in kinetics (MassAction, Hill, Michaelis–Menten) and NN-based kinetics.
-*   **Exact, approximate, and differentiable SSA**: `DirectMethod`, `FirstReactionMethod`, `TauLeaping`, plus differentiable variants (`DifferentiableDirect`, `DifferentiableFirstReaction`, `DGA`).
-*   **Deterministic and CLE support**: ODE (`vector_field`, `diffrax_ode_term`) and CLE/SDE (`drift_fn`, `noise_coupling`, `diffrax_sde_term`) compatible with Diffrax.
-*   **Controllers**: Time-based interventions (e.g., `Timer`) to manipulate species during simulations.
-*   **Likelihood and RL utilities**: `ReactionNetwork.log_prob` for exact trajectories and helpers for REINFORCE-style training.
-*   **Analysis and visualization**: Differentiable autocorrelation, cross-correlation, differentiable histograms/MI, and plotting utilities.
+- **Hardware-accelerated & composable:** JIT compilation, batched vectorization, and GPU/TPU acceleration via JAX and Equinox.
+- **Exact, approximate & differentiable SSA:** Gillespie and tau-leaping solvers with pathwise gradients for end-to-end optimization.
+- **Unified CME / CLE / ODE models:** simulate the same network as a jump process, Chemical Langevin SDE, or mean-field ODE.
+- **Flexible kinetics & interventions:** built-in biochemical kinetics, learnable neural-network propensities, and runtime interventions.
+- **Likelihoods & differentiable analysis:** exact trajectory log-likelihoods, REINFORCE helpers, histograms, correlations, mutual information, and stochastic thermodynamics.
 
 ## Installation
 
-**GPU support**
-
-`stochastix` (as all other JAX-based libraries) relies on JAX for hardware acceleration support. To run on GPU or other accelerators, you need to install the appropriate JAX version. If JAX is not already present, the standard `stochastix` installation will automatically install the CPU version.
-
-
-Please refer to the [JAX installation guide](https://jax.readthedocs.io/en/latest/installation.html) for the latest guidelines.
-
-
-- **pip**
-
-To install the package and core dependencies:
-
 ```bash
-pip install stochastix
+pip install stochastix        # or: uv add stochastix
 ```
 
-or directly from the repository:
-
-```bash
-pip install git+https://github.com/fmottes/stochastix.git
-```
-
-**Note:** in order to run the example Jupyter notebooks, you need to install the optional dependencies:
-
-```bash
-pip install stochastix[notebooks]
-```
-
-- **uv**
-
-You can add the package to your project dependencies with:
-
-```bash
-uv add stochastix
-```
-
-For all other `uv` installation options, see the [uv docs](https://docs.astral.sh/uv/).
-
-
+- **Notebooks:** `pip install "stochastix[notebooks]"` (adds `ipykernel`, `optax`, `tqdm`).
+- **From source:** `pip install git+https://github.com/fmottes/stochastix.git`
+- **GPU / TPU:** install the matching accelerator build of JAX first — see the [JAX installation guide](https://docs.jax.dev/en/latest/installation.html).
 
 ## Quick Example
-
-A basic simulation of a chain reaction with Gillespie's direct method:
 
 ```python
 import jax
@@ -70,7 +32,6 @@ import jax.numpy as jnp
 import stochastix as stx
 from stochastix.kinetics import MassAction
 
-# simple reaction chain with mass action rates
 network = stx.ReactionNetwork(
     [
         stx.Reaction('0 -> X', MassAction(k=0.01)),
@@ -78,32 +39,25 @@ network = stx.ReactionNetwork(
     ]
 )
 
+x0 = jnp.array([0, 0])  # initial counts [X, Y]
+key = jax.random.PRNGKey(0)
 
-x0 = jnp.array([0, 0])  # initial conditions [X,Y]
-sim_key = jax.random.PRNGKey(0)  # key for jax random number generator
-
-# solve with direct method from t0=0s to t1=100s
-sim_results = stx.stochsimsolve(sim_key, network, x0, T=100.0)
+results = stx.stochsimsolve(key, network, x0, T=100.0)
 ```
 
 ## Diving deeper
 
-- [Basic Usage](basic-usage.md): quick examples of basic library functionalities.
-- [User Guide](user-guide/key-concepts.md): more detailed examples and explanations of the library features.
-- [Example notebooks](https://github.com/fmottes/stochastix/tree/main/example-notebooks): Miscellaneous examples in Jupyter notebook format.
-
-
-## API Reference
-
-The full API reference is available [here](api/index.md).
-
+- [Basic Usage](basic-usage.md): quick examples of core library functionalities.
+- [User Guide](user-guide/key-concepts.md): detailed explanations of library features.
+- [API Reference](api/index.md): full module and function reference.
+- [Example notebooks](https://github.com/fmottes/stochastix/tree/main/example-notebooks): Jupyter notebooks with worked examples.
 
 ## Citation
 
-If you use this software, please cite the paper:
+If you use `stochastix` in your research, please cite:
 
-> **Gradient-based optimization of exact stochastic kinetic models**
-> Francesco Mottes, Qian-Ze Zhu, Michael P. Brenner
+> **Gradient-based optimization of exact stochastic kinetic models**<br>
+> Francesco Mottes, Qian-Ze Zhu, Michael P. Brenner<br>
 > [arXiv:2601.14183](https://arxiv.org/abs/2601.14183) (2026)
 
 ```bibtex

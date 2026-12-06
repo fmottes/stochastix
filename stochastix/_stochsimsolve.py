@@ -10,7 +10,7 @@ import jax.numpy as jnp
 
 from ._simulation_results import SimulationResults
 from ._state_utils import pytree_to_state, state_to_pytree
-from .solvers import DifferentiableDirect, SimulationStep
+from .solvers import DifferentiableDirect, DifferentiableFirstReaction, SimulationStep
 
 if typing.TYPE_CHECKING:
     from .controllers import AbstractController
@@ -72,6 +72,7 @@ def _do_step_logic(
     key_step: jax.Array,
     reaction_null: jax.Array,
     a_zeros: jax.Array,
+    save_reaction_weights: bool = False,
 ):
     """Core stepping logic that performs one simulation step for `stochsimsolve`."""
     key_solver, key_controller = jax.random.split(key_step)
@@ -85,7 +86,7 @@ def _do_step_logic(
             reaction_idx=reaction_null,
             propensities=a_zeros,
         )
-        return step_result, s_state
+        return step_result, s_state, a_zeros if save_reaction_weights else None
 
     def _active_step(args):
         net, t_cur, x_cur, s_state, k_solver = args
@@ -93,7 +94,14 @@ def _do_step_logic(
         a0 = jnp.sum(a)
 
         def _do_step(a_arg):
-            return solver.step(net, t_cur, x_cur, a_arg, s_state, key=k_solver)
+            if save_reaction_weights:
+                return solver._step_with_weights(
+                    net, t_cur, x_cur, a_arg, s_state, key=k_solver
+                )
+            step_result, s_new = solver.step(
+                net, t_cur, x_cur, a_arg, s_state, key=k_solver
+            )
+            return step_result, s_new, None
 
         def _no_rxn(_a_arg):
             # When a controller is active and t < T, propose dt=inf so scheduled
@@ -111,13 +119,14 @@ def _do_step_logic(
                     propensities=a_zeros,
                 ),
                 s_state,
+                a_zeros if save_reaction_weights else None,
             )
 
         return jax.lax.cond(a0 > 0, _do_step, _no_rxn, a)
 
     # Gate propensity evaluation on t < T so non-vmapped runs skip trailing steps.
     step_args = (network, t, x, solver_state, key_solver)
-    step_result, solver_state_new = jax.lax.cond(
+    step_result, solver_state_new, weights = jax.lax.cond(
         t < T, _active_step, _stop_step, step_args
     )
 
@@ -132,8 +141,10 @@ def _do_step_logic(
     new_t, new_x, new_step_result = _clamp_step_to_horizon(
         t, x, T, step_result, reaction_null, a_zeros
     )
+    if weights is not None:
+        weights = jnp.where(new_step_result.reaction_idx >= 0, weights, 0.0)
 
-    return new_t, new_x, controller_state, solver_state_new, new_step_result
+    return new_t, new_x, controller_state, solver_state_new, new_step_result, weights
 
 
 def _initialize_simulation(
@@ -188,6 +199,8 @@ def stochsimsolve(
     save_trajectory: bool = True,
     save_propensities: bool = True,
     checkpoint: bool = False,
+    *,
+    save_reaction_weights: bool = False,
 ) -> SimulationResults:
     """Run a stochastic simulation of a reaction network.
 
@@ -219,6 +232,10 @@ def stochsimsolve(
                where the computational graph per step is large.
             When `save_trajectory=True`, checkpointing is especially efficient as
             recomputation starts from the stored trajectory states. Defaults to False.
+        save_reaction_weights: Save straight-through reaction choices for entropy
+            gradients. Requires a full trajectory and an exact forward
+            `DifferentiableDirect` or `DifferentiableFirstReaction` solver.
+            Defaults to False.
 
     Returns:
         SimulationResults. An object with the following attributes:
@@ -264,6 +281,15 @@ def stochsimsolve(
     key_loop, t0, x_init, a_init, solver_state0, controller_state, reaction_null = (
         _initialize_simulation(key, network, solver, controller, x0, t0)
     )
+    if save_reaction_weights and (
+        not save_trajectory
+        or not solver.is_exact_solver
+        or not isinstance(solver, (DifferentiableDirect, DifferentiableFirstReaction))
+    ):
+        raise ValueError(
+            'save_reaction_weights requires a full trajectory and an exact forward '
+            'DifferentiableDirect or DifferentiableFirstReaction solver.'
+        )
     T_arr = jnp.asarray(T, dtype=t0.dtype)
     a_zeros = jnp.zeros_like(a_init)
 
@@ -278,20 +304,26 @@ def stochsimsolve(
         # Recursive split for consistent random sequence
         key_step, key_next = jax.random.split(key_current)
 
-        new_t, new_x, new_controller_state, new_solver_state, new_step_result = (
-            _do_step_logic(
-                network,
-                solver,
-                controller,
-                T_arr,
-                t,
-                x,
-                controller_state,
-                solver_state,
-                key_step,
-                reaction_null,
-                a_zeros,
-            )
+        (
+            new_t,
+            new_x,
+            new_controller_state,
+            new_solver_state,
+            new_step_result,
+            weights,
+        ) = _do_step_logic(
+            network,
+            solver,
+            controller,
+            T_arr,
+            t,
+            x,
+            controller_state,
+            solver_state,
+            key_step,
+            reaction_null,
+            a_zeros,
+            save_reaction_weights,
         )
         new_carry = (new_t, new_x, new_controller_state, new_solver_state, key_next)
 
@@ -303,7 +335,7 @@ def stochsimsolve(
             # Create a step result without propensities to save memory
             new_step_result = new_step_result._replace(propensities=None)
 
-        return new_carry, (new_t, new_step_result)
+        return new_carry, (new_t, new_step_result, weights)
 
     if checkpoint:
         _step = jax.checkpoint(_step)
@@ -324,7 +356,7 @@ def stochsimsolve(
 
     if save_trajectory:
         # Mode: Full trajectory
-        t_h, step_history = history
+        t_h, step_history, reaction_weights = history
         x_h = step_history.x_new
         a_h = step_history.propensities
         r_h = step_history.reaction_idx
@@ -340,6 +372,7 @@ def stochsimsolve(
             t=ts,
             propensities=a_h,  # Already None when save_propensities=False
             reactions=r_h,
+            reaction_weights=reaction_weights,
             time_overflow=time_overflow,
             species=network.species,
         )

@@ -19,6 +19,7 @@ nav:
       - Simulation Examples: 'example-notebooks/simulation-examples.ipynb'
       - CME <> ODE <> SDE Conversion: 'example-notebooks/model-conversion.ipynb'
       - Mutual Information: 'example-notebooks/mutual-information-example.ipynb'
+      - Stochastic Thermodynamics: 'example-notebooks/stochastic-thermodynamics-example.ipynb'
 
     - Optimization:
       - Simple Gene Expression Model: 'example-notebooks/simple-gene-expression.ipynb'
@@ -47,6 +48,7 @@ nav:
     - Systems: 'api/systems.md'
     - Generators: 'api/generators.md'
     - Analysis: 'api/analysis.md'
+    - Stochastic Thermodynamics: 'api/thermo.md'
 
     - Utilities:
       - Optimization: 'api/utils/optimization.md'
