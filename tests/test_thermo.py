@@ -772,7 +772,7 @@ def test_total_entropy_production_without_stored_propensities_and_invalid_window
             jnp.array([10.0, 10.0]),
             k,
             T=2.0,
-            max_steps=60,
+            max_steps=200,
             save_propensities=False,
         )
     )(keys)
@@ -1317,3 +1317,174 @@ def test_ness_tur_and_ift_match_exact_theory():
         )
     )
     assert emp_q == pytest.approx(exact_q, abs=0.08)
+
+
+def test_windowed_observables_reject_truncated_and_uncovered_runs():
+    net = _reversible_pair(2.0, 1.0)
+    # 1. Truncated run: exhausts max_steps well before T=5.0.
+    res_trunc = stx.stochsimsolve(
+        jax.random.key(60),
+        net,
+        jnp.array([50.0, 50.0]),
+        T=5.0,
+        max_steps=10,
+        solver=stx.DirectMethod(),
+    )
+    assert bool(res_trunc.time_overflow)
+    assert float(res_trunc.t[-1]) < 1.0
+
+    with pytest.raises(Exception, match='not covered by the simulated trajectory'):
+        thermo.entropy_production(net, res_trunc, t_window=(0.0, 5.0))
+    with pytest.raises(Exception, match='not covered by the simulated trajectory'):
+        thermo.entropy_production_rate(net, res_trunc, t_window=(0.0, 5.0))
+    with pytest.raises(Exception, match='not covered by the simulated trajectory'):
+        thermo.schnakenberg_epr(net, res_trunc, t_window=(0.0, 5.0))
+    with pytest.raises(Exception, match='not covered by the simulated trajectory'):
+        thermo.reaction_currents(net, res_trunc, t_window=(0.0, 5.0))
+    with pytest.raises(Exception, match='not covered by the simulated trajectory'):
+        thermo.reaction_currents(
+            net, res_trunc, normalize_by_time=False, t_window=(0.0, 5.0)
+        )
+
+    # Overflow AFTER t_final is still valid for the covered window.
+    t_covered = float(res_trunc.t[-1]) * 0.5
+    assert jnp.isfinite(
+        thermo.entropy_production_rate(net, res_trunc, t_window=(0.0, t_covered))
+    )
+    assert jnp.all(
+        jnp.isfinite(
+            thermo.reaction_currents(net, res_trunc, t_window=(0.0, t_covered))
+        )
+    )
+
+    # 2. Under-simulated run: time_overflow is False, but T < t_final while active.
+    res_short = stx.stochsimsolve(
+        jax.random.key(61),
+        net,
+        jnp.array([10.0, 10.0]),
+        T=1.0,
+        max_steps=200,
+        solver=stx.DirectMethod(),
+    )
+    assert not bool(res_short.time_overflow)
+    with pytest.raises(Exception, match='not covered by the simulated trajectory'):
+        thermo.entropy_production_rate(net, res_short, t_window=(0.0, 2.0))
+    with pytest.raises(Exception, match='not covered by the simulated trajectory'):
+        thermo.reaction_currents(net, res_short, t_window=(0.0, 2.0))
+
+    # 3. Window starting before t0.
+    res_delayed = stx.stochsimsolve(
+        jax.random.key(62),
+        net,
+        jnp.array([10.0, 10.0]),
+        t0=1.0,
+        T=3.0,
+        max_steps=200,
+        solver=stx.DirectMethod(),
+    )
+    with pytest.raises(Exception, match='not covered by the simulated trajectory'):
+        thermo.entropy_production_rate(net, res_delayed, t_window=(0.5, 2.5))
+    with pytest.raises(Exception, match='not covered by the simulated trajectory'):
+        thermo.reaction_currents(net, res_delayed, t_window=(0.5, 2.5))
+
+    # 4. Batched total_entropy_production rejects truncated runs as well.
+    keys = jax.random.split(jax.random.key(63), 4)
+    batch_trunc = eqx.filter_vmap(
+        lambda k: stx.stochsimsolve(
+            k,
+            net,
+            jnp.array([50.0, 50.0]),
+            T=5.0,
+            max_steps=10,
+            solver=stx.DirectMethod(),
+        )
+    )(keys)
+    with pytest.raises(Exception, match='not covered by the simulated trajectory'):
+        thermo.total_entropy_production(
+            net,
+            batch_trunc,
+            'A',
+            0.0,
+            5.0,
+            n_grid_points=21,
+            min_max_vals=(0.0, 100.0),
+        )
+
+
+def test_time_averaged_affinity_preserves_dwell_time_gradient():
+    # Two-jump max_steps-limited run with DirectMethod keeps reaction choices
+    # fixed under small rate perturbations, so AD must match finite differences
+    # (which include the dwell-time weighting derivative).
+    def aff_two_jumps(kf):
+        net = stx.ReactionNetwork(
+            [
+                stx.Reaction('0 -> A', stx.kinetics.MassAction(kf)),
+                stx.Reaction('A -> 0', stx.kinetics.MassAction(1.0)),
+            ]
+        )
+        res = stx.stochsimsolve(
+            jax.random.key(70),
+            net,
+            jnp.array([1.0]),
+            T=100.0,
+            max_steps=2,
+            solver=stx.DirectMethod(),
+        )
+        return thermo.affinities(net, res, reduce='time_average')[0]
+
+    kf0 = jnp.array(2.0)
+    ad_grad = float(jax.grad(aff_two_jumps)(kf0))
+    eps = 1e-4
+    fd_grad = float((aff_two_jumps(kf0 + eps) - aff_two_jumps(kf0 - eps)) / (2 * eps))
+    assert ad_grad == pytest.approx(fd_grad, rel=1e-3, abs=1e-4)
+
+    # Fixed-horizon run (including the censored terminal dwell).
+    def aff_fixed_horizon(kf):
+        net = stx.ReactionNetwork(
+            [
+                stx.Reaction('0 -> A', stx.kinetics.MassAction(kf)),
+                stx.Reaction('A -> 0', stx.kinetics.MassAction(1.0)),
+            ]
+        )
+        res = stx.stochsimsolve(
+            jax.random.key(71),
+            net,
+            jnp.array([1.0]),
+            T=1.5,
+            max_steps=40,
+            solver=stx.DirectMethod(),
+        )
+        return thermo.affinities(net, res, reduce='time_average')[0]
+
+    ad_h = float(jax.grad(aff_fixed_horizon)(kf0))
+    fd_h = float(
+        (aff_fixed_horizon(kf0 + eps) - aff_fixed_horizon(kf0 - eps)) / (2 * eps)
+    )
+    assert ad_h == pytest.approx(fd_h, rel=1e-3, abs=1e-4)
+
+    # Singular (+inf) channel must not poison the shared dwell-time gradient
+    # of a finite channel when differentiating through stochsimsolve.
+    def healthy_channel_with_singular_sibling(kc):
+        net = stx.ReactionNetwork(
+            [
+                stx.Reaction('A -> B', stx.kinetics.MassAction(1.0)),
+                stx.Reaction('B -> A', stx.kinetics.MassAction(0.0)),
+                stx.Reaction('C -> D', stx.kinetics.MassAction(kc)),
+                stx.Reaction('D -> C', stx.kinetics.MassAction(1.0)),
+            ]
+        )
+        res = stx.stochsimsolve(
+            jax.random.key(72),
+            net,
+            jnp.array([1.0, 0.0, 5.0, 5.0]),
+            T=1.0,
+            max_steps=30,
+            solver=stx.DifferentiableDirect(),
+        )
+        return thermo.affinities(net, res, reduce='time_average')[2]
+
+    val, grad_kc = eqx.filter_value_and_grad(healthy_channel_with_singular_sibling)(
+        jnp.array(2.0)
+    )
+    assert jnp.isfinite(val)
+    assert jnp.isfinite(grad_kc)

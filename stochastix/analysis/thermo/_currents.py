@@ -10,6 +10,7 @@ import jax.numpy as jnp
 
 from ..._state_utils import pytree_to_state
 from ._utils import (
+    _check_window_coverage,
     _normalize_time_window,
     _propensity_trajectory,
     _require_reaction_indices,
@@ -123,7 +124,7 @@ def affinities(
         weights = mask.astype(a_pre.dtype)
         reduction_mask = mask
     else:  # 'time_average'
-        dt = jax.lax.stop_gradient(jnp.diff(results.t))
+        dt = jnp.diff(results.t)
         weights = dt
         # Include the censored dwell from the final reaction to the observation
         # endpoint even though no reaction fires at the end of that interval.
@@ -133,9 +134,19 @@ def affinities(
     # inf * 0 = NaN in either the forward or backward pass.
     masked_affinity = jnp.where(reduction_mask[:, None], affinity, 0.0)
     masked_weights = jnp.where(reduction_mask, weights, 0.0)[:, None]
+    # Keep non-finite channels (+inf) forward without letting 0 * inf in their
+    # backward pass poison the shared dwell-time cotangent for finite channels.
+    finite_affinity = jnp.isfinite(masked_affinity)
+    safe_affinity = jnp.where(finite_affinity, masked_affinity, 0.0)
+    weighted = jnp.where(
+        finite_affinity, safe_affinity * masked_weights, masked_affinity
+    )
     tiny = jnp.finfo(a_pre.dtype).tiny
     denom = jnp.maximum(jnp.sum(masked_weights), tiny)
-    return jnp.sum(masked_affinity * masked_weights, axis=0) / denom
+    num = jnp.sum(weighted, axis=0)
+    finite_num = jnp.isfinite(num)
+    safe_num = jnp.where(finite_num, num, 0.0)
+    return jnp.where(finite_num, safe_num / denom, num)
 
 
 def reaction_currents(
@@ -175,8 +186,10 @@ def reaction_currents(
             given, or ``results.t[-1] - results.t[0]`` otherwise) to give a
             rate; otherwise return net counts.
         t_window: Optional ``(t_initial, t_final)`` physical-time window over
-            which to accumulate firings. When ``None`` (default), counts all
-            recorded firings without a boundary time kernel.
+            which to accumulate firings. The trajectory must cover the window
+            (unless it terminated in an absorbing state). When ``None``
+            (default), counts all recorded firings without a boundary time
+            kernel.
         time_kernel_bw: Event-time gradient kernel used when ``t_window`` is
             provided. ``'adaptive'`` (default) uses each event's inverse total
             pre-event propensity (requires ``save_propensities=True``), a
@@ -242,8 +255,12 @@ def reaction_currents(
     net = counts - reverse_counts
     if normalize_by_time:
         duration = t_final - t_initial if t_window is not None else _total_time(results)
-        return _safe_divide_by_time(net, duration)
-    return net
+        out = _safe_divide_by_time(net, duration)
+    else:
+        out = net
+    if t_window is not None:
+        out = _check_window_coverage(out, network, results, t_initial, t_final)
+    return out
 
 
 def schnakenberg_epr(

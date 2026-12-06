@@ -434,6 +434,47 @@ def _normalize_time_window(
     return t_initial, t_final
 
 
+def _check_window_coverage(
+    value: jax.Array,
+    network: ReactionNetwork,
+    results: SimulationResults,
+    t_initial: jax.Array,
+    t_final: jax.Array,
+) -> jax.Array:
+    """Attach a runtime guard requiring the trajectory to cover the window.
+
+    Rejects windows starting before ``results.t[0]`` and windows ending past
+    ``results.t[-1]`` unless the trajectory terminated in an absorbing state.
+    """
+    t_end = results.t[-1]
+    overflow = (
+        jnp.asarray(results.time_overflow, dtype=bool)
+        if results.time_overflow is not None
+        else jnp.asarray(False)
+    )
+    after_end = t_final > t_end
+    active = jax.lax.cond(
+        after_end & ~overflow,
+        lambda _: (
+            jnp.sum(
+                network.propensity_fn(
+                    pytree_to_state(results.x, network.species)[-1], t_end
+                )
+            )
+            > 0
+        ),
+        lambda _: jnp.asarray(False),
+        None,
+    )
+    uncovered = (t_initial < results.t[0]) | (after_end & (overflow | active))
+    return eqx.error_if(
+        value,
+        uncovered,
+        'Observation window is not covered by the simulated trajectory '
+        '(increase `T` or `max_steps`, or check `results.t[0]`).',
+    )
+
+
 def _window_time_kernel_correction(
     results: SimulationResults,
     increments: jax.Array,
